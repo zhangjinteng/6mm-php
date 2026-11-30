@@ -13,7 +13,7 @@ final class CustomerService
 {
     public const PROVIDER = '6mm';
     public const MODULE = 'customer_service';
-    public const ENDPOINT = 'https://cs.6mm.com/api/v1/integrations/exchange/tenants';
+    public const ENDPOINT = 'https://widget.chatvow.com/api/v1/integrations/exchange/tenants';
     public function __construct(private CustomerServiceContext $host) {}
 
     private const ACTION = 'businessConfig:channel:provision';

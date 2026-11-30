@@ -9,6 +9,8 @@ function check(bool $ok,string $why): void { if (!$ok) throw new RuntimeExceptio
 function denied(callable $f): void { try {$f();} catch(DomainConfigException){return;} throw new RuntimeException('Expected rejection'); }
 $db=new SQLiteConnection(new PDO('sqlite::memory:'),':memory:','',['driver'=>'sqlite']);
 foreach ([
+    'create table wl_tenants(tenant_id integer primary key,domain_binding_limit integer default 3 not null)',
+    'insert into wl_tenants(tenant_id) values (1),(2)',
     'create table wl_sites(site_id integer,tenant_id integer,status text)',
     'create table wl_site_domains(site_id integer,domain text unique,is_primary integer)',
     'create table wl_site_config_snapshots(site_id integer, config_version integer)',
@@ -50,10 +52,25 @@ $due(); $w->sweep(function($action,$b){check($action==='getDomainStatus' && $b->
     return ['tenantId'=>'aws-7','status'=>'active'];},$pub,$never);
 check($db->table('wl_site_domains')->where('site_id',10)->where('is_primary',1)->value('domain')==='old.example','primary unchanged');
 check($db->table('wl_site_domains')->where('domain',$domain)->exists(),'published when active');
+check($w->quota(1,10)===['used'=>2,'limit'=>3],'published binding counts only once');
+$db->statement("insert into wl_sites values(11,1,'enabled')");
+$db->statement("insert into wl_site_domains values(11,'another.example',1)");
+denied(fn()=>$p->prepare(1,10,9,'overflow.example.com'));
+$p->prepare(1,10,9,$domain); // existing reservation is still idempotent
+denied(fn()=>$w->setLimit(1,10,10,$never));
+$audit=[];
+$p->setLimit(1,10,2,function($old,$new)use(&$audit){$audit[]=[$old,$new];});
+check($audit===[[3,2]],'platform change audited');
+try { $p->setLimit(1,10,8,$never); throw new LogicException('expected audit failure'); }
+catch(RuntimeException $e) { check($e->getMessage()==='unexpected invocation','audit failure propagated'); }
+check($w->quota(1,10)===['used'=>3,'limit'=>2],'lowering preserves existing domains');
 $p->remove(1,10,8,$domain,$pub);
+check($p->quota(1,10)['used']===3,'deleting still reserves capacity');
 denied(fn()=>$w->prepare(2,20,9,$domain));
 $p->sweep(fn()=>['tenantId'=>'aws-7','status'=>'deleting','retryAfterSeconds'=>30],$pub,$never);
 $due();$p->sweep(fn()=>['tenantId'=>'aws-7','status'=>'deleted'],$pub,$never);
+check($p->quota(1,10)['used']===2,'confirmed deletion releases capacity');
+$p->setLimit(1,10,3,static fn()=>null);
 $w->prepare(2,20,9,$domain); check($rows->where('site_id',20)->value('binding_id')!==$id,'new id after deleted');
 $race='race.example.com';
 $w->prepare(1,10,9,$race); $w->verify(1,10,9,$race);

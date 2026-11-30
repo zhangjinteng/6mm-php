@@ -25,6 +25,42 @@ final class DomainBindings
         if ($site < 1 || (int)$actual !== $site) $this->fail('无权操作该站点');
     }
     private function scoped(int $tenant,int $site) { return $this->live()->where('tenant_id',$tenant)->where('site_id',$site); }
+
+    private function tenantLimit(int $tenant, bool $lock): int
+    {
+        $query = $this->table('wl_tenants')->where('tenant_id', $tenant);
+        $limit = ($lock ? $query->lockForUpdate() : $query)->value('domain_binding_limit');
+        if ($limit === null) $this->fail('白标域名配额不存在');
+        return (int)$limit;
+    }
+
+    private function used(int $tenant): int
+    {
+        $published = $this->table('wl_site_domains')->select('domain')->whereIn('site_id',
+            $this->table('wl_sites')->select('site_id')->where('tenant_id', $tenant));
+        $names = $published->union($this->live()->select('domain')->where('tenant_id', $tenant));
+        return $this->db->query()->fromSub($names, 'reserved_domains')->count();
+    }
+
+    public function quota(int $tenant, int $site): array
+    {
+        $this->site($tenant, $site);
+        return ['used'=>$this->used($tenant), 'limit'=>$this->tenantLimit($tenant, false)];
+    }
+
+    public function setLimit(int $tenant, int $site, int $limit, callable $audit): void
+    {
+        if ($this->actor !== 'platform' || $limit < 1 || $limit > 20) $this->fail('无权调整配额或配额超出范围');
+        $this->site($tenant, $site);
+        $this->db->transaction(function () use ($tenant, $limit, $audit) {
+            // Match prepare()'s table-then-row lock order even when lowering a quota.
+            $this->publicationLock();
+            $before = $this->tenantLimit($tenant, true);
+            if ($before === $limit) return;
+            $this->table('wl_tenants')->where('tenant_id',$tenant)->update(['domain_binding_limit'=>$limit]);
+            $audit($before, $limit);
+        });
+    }
     public function needsFirstPublication(int $tenant,int $site): bool
     {
         $this->site($tenant,$site);
@@ -53,8 +89,8 @@ final class DomainBindings
             if ($this->table('wl_site_domains')->where('domain',$domain)->exists() || $this->live()->where('domain',$domain)->exists()) {
                 $this->fail('域名已被使用；已上线域名请联系运维迁移');
             }
-            $published = $this->table('wl_site_domains')->where('site_id',$site)->pluck('domain')->all();
-            if (count($published)+$this->scoped($tenant,$site)->whereNotIn('domain',$published)->count() >= 20) $this->fail('访问域名最多 20 个');
+            $limit = $this->tenantLimit($tenant, true);
+            if ($this->used($tenant) >= $limit) $this->fail("该白标域名配额已满（上限 {$limit} 个）");
             $this->rows()->insert(['binding_id'=>(string)Str::uuid(),'tenant_id'=>$tenant,'site_id'=>$site,'domain'=>$domain,
                 'dns_zone'=>$zone,'ownership_token'=>bin2hex(random_bytes(24)),'status'=>'waiting_for_dns',
                 'actor_type'=>$this->actor,'operator_id'=>$operator,'created_at'=>$this->now(),'updated_at'=>$this->now()]);
