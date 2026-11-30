@@ -82,6 +82,21 @@ $w->sweep(function()use($p,$pub,$race){
 },$pub,$never);
 check($db->table('wl_domain_bindings')->where('domain',$race)->value('status')==='deleting','late poll cannot undo deletion');
 check(!$db->table('wl_site_domains')->where('domain',$race)->exists(),'late poll cannot publish');
+$db->statement("insert into wl_tenants(tenant_id,domain_binding_limit) values (3,10),(4,10)");
+$db->statement("insert into wl_sites values(30,3,'enabled'),(40,4,'enabled')");
+$p->prepare(3,30,8,'one.example.com');
+$p->remove(3,30,8,'one.example.com',$never);
+$w->prepare(3,30,9,'one.example.com'); // a new reservation after unbinding
+$p->prepare(3,30,8,'two.example.com');
+$w->prepare(3,30,9,'two.example.com'); // idempotent even at the rolling limit
+check($p->quota(3,30)===['used'=>2,'limit'=>10],'live quota is independent of creation history');
+denied(fn()=>$w->prepare(3,30,9,'three.example.com'));
+check($db->table('wl_domain_bindings')->where('tenant_id',3)->count()===3,'fourth request creates no row');
+$w->prepare(4,40,9,'other.example.com'); // separate tenant, same operator
+$db->table('wl_domain_bindings')->where('tenant_id',3)->where('status','deleted')
+    ->update(['created_at'=>gmdate('Y-m-d H:i:s',time()-86400).'+00:00']);
+$w->prepare(3,30,9,'three.example.com');
+denied(fn()=>$p->prepare(3,30,8,'four.example.com'));
 $cfg=['cname_target'=>'target.example.net','apex_ready'=>true,'apex_ipv4'=>['1.1.1.1','8.8.8.8','9.9.9.9']];
 $b=(object)['domain'=>'brand.co.uk','dns_zone'=>'brand.co.uk','ownership_token'=>'abc'];
 check((new DomainDns([]))->records($b)===[],'apex pending');

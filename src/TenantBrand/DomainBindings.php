@@ -10,6 +10,8 @@ use SixMm\Shared\TenantConfig\ConfigSnapshotWriter;
 /** One durable intent per hostname. No DNS/AWS calls inside a database transaction. */
 final class DomainBindings
 {
+    private const NEW_BINDINGS_PER_24H = 3;
+
     public function __construct(private ConnectionInterface $db, private BindingDns $dns, private string $actor,
         private string $prefix = 'control_plane.') {}
     private function table(string $table) { return $this->db->table($this->prefix.$table); }
@@ -91,6 +93,11 @@ final class DomainBindings
             }
             $limit = $this->tenantLimit($tenant, true);
             if ($this->used($tenant) >= $limit) $this->fail("该白标域名配额已满（上限 {$limit} 个）");
+            // Unbinding releases a domain slot, but not its creation in the rolling window.
+            $recent = $this->rows()->where('tenant_id', $tenant)->where('created_at', '>', $this->now(-86400))->count();
+            if ($recent >= self::NEW_BINDINGS_PER_24H) {
+                $this->fail('该白标最近 24 小时已发起 '.self::NEW_BINDINGS_PER_24H.' 次新绑定，请稍后再试');
+            }
             $this->rows()->insert(['binding_id'=>(string)Str::uuid(),'tenant_id'=>$tenant,'site_id'=>$site,'domain'=>$domain,
                 'dns_zone'=>$zone,'ownership_token'=>bin2hex(random_bytes(24)),'status'=>'waiting_for_dns',
                 'actor_type'=>$this->actor,'operator_id'=>$operator,'created_at'=>$this->now(),'updated_at'=>$this->now()]);
