@@ -8,7 +8,6 @@ use DateTimeImmutable;
 use DateTimeZone;
 use Illuminate\Database\ConnectionInterface;
 use Illuminate\Database\Query\Builder;
-use Illuminate\Database\Query\JoinClause;
 use InvalidArgumentException;
 
 final class ApplicationReadService
@@ -85,11 +84,17 @@ final class ApplicationReadService
         if (!$owners || $applicationId === '') {
             return null;
         }
-        $row = $this->scoped($owners)->where('id', $applicationId)->first();
+        $row = $this->scoped($owners, true)->where('id', $applicationId)->first();
         if ($row === null) {
             return null;
         }
         $detail = $this->application($row, true);
+        $detail['authorized'] = ApplicationApprovalSnapshot::ready($row)
+            && $row->live_platform_cancel === '' && $row->live_merchant_cancel === '';
+        $detail['note'] = $row->internal_note;
+        $detail['homeSiteId'] = (string) $row->home_site_id;
+        $detail['agentId'] = (string) $row->agent_id;
+        $detail += $this->openingReceipt($row);
         $detail['history'] = $this->scoped($owners)->where('leader_id', $row->leader_id)
             ->where('home_site_id', $row->home_site_id)->where('agent_id', $row->agent_id)
             ->where('number', '<=', $row->number)->whereNotNull('reviewed_at')
@@ -98,37 +103,28 @@ final class ApplicationReadService
         return $detail;
     }
 
-    private function scoped(array $owners): Builder
+    private function openingReceipt(object $row): array
     {
-        $directory = [];
-        foreach ($owners as $owner) {
-            $site = (string) ($owner['homeSiteId'] ?? '');
-            $agent = (string) ($owner['agentId'] ?? '');
-            if ($site === '0') {
-                throw new InvalidArgumentException('Application owner requires a positive home site ID.');
-            }
-            foreach ([$site, $agent] as $id) {
-                if (!preg_match('/^(0|[1-9][0-9]{0,18})$/D', $id) ||
-                    (strlen($id) === 19 && strcmp($id, '9223372036854775807') > 0)) {
-                    throw new InvalidArgumentException('Invalid application owner identity.');
-                }
-            }
-            $directory[$site . ':' . $agent] = [
-                'site' => $site, 'agent' => $agent, 'owner_id' => (string) $owner['ownerId'],
-                'owner_type' => $owner['ownerType'], 'owner_name' => $owner['ownerName'],
-            ];
-        }
+        $opening = $this->connection->table('copytrading.account_operations')
+            ->where('id', 'user-opening:LEAD:' . $row->id)
+            ->whereRaw("spec->>'Scope' = ? and spec->>'Subject' = ?", [$row->scope, $row->user_id])
+            ->whereRaw("spec->>'Home' = ? and spec->>'Agent' = ?", [(string) $row->home_site_id, (string) $row->agent_id])
+            ->whereRaw("spec->'Command'->>'Purpose' = 'LEAD' and spec->'Command'->>'BusinessKey' = ?", [$row->id])
+            ->selectRaw("state, result->>'OwnerUserID' as subject, result->>'ExecutionUserID' as execution_uid, result->>'RelationID' as relation_id")
+            ->first();
+        $confirmed = $opening && $opening->state === 'SUCCEEDED' && $opening->subject === $row->user_id
+            && ctype_digit((string) $opening->execution_uid) && (int) $opening->execution_uid > 0
+            && $opening->execution_uid !== $row->user_id && ctype_digit((string) $opening->relation_id) && (int) $opening->relation_id > 0;
+        return [
+            'openingStatus' => $confirmed ? 'SUCCEEDED' : (($opening->state ?? null) === 'SUBMITTING' ? 'SUBMITTING' : null),
+            'executionUserId' => $confirmed ? $opening->execution_uid : null,
+            'openingRelationId' => $confirmed ? $opening->relation_id : null,
+        ];
+    }
 
-        $directoryQuery = $this->connection->query()->fromRaw(
-            'jsonb_to_recordset(?::jsonb) as d(site bigint, agent bigint, owner_id text, owner_type text, owner_name text)',
-            [json_encode(array_values($directory), JSON_THROW_ON_ERROR)]
-        );
-        $base = $this->connection->table('copytrading.applications as a')
-            ->joinSub($directoryQuery, 'o', fn (JoinClause $join) =>
-                $join->on('o.site', '=', 'a.home_site_id')->on('o.agent', '=', 'a.agent_id'))
-            ->join('copytrading.leaders as l', fn (JoinClause $join) => $join
-                ->on('l.id', '=', 'a.leader_id')->on('l.scope', '=', 'a.scope')
-                ->on('l.user_id', '=', 'a.user_id')->on('l.business', '=', 'a.business'))
+    private function scoped(array $owners, bool $withReviewFacts = false): Builder
+    {
+        $base = ApplicationOwnerQuery::scoped($this->connection, $owners)
             ->select(['a.id', 'a.scope', 'a.home_site_id', 'a.agent_id', 'a.user_id', 'l.id as leader_id', 'a.number', 'a.assessment',
                 'a.submitted_at', 'a.reviewed_at', 'a.rule_id', 'a.reason', 'a.reviewer',
                 'o.owner_id', 'o.owner_type', 'o.owner_name'])
@@ -138,6 +134,9 @@ final class ApplicationReadService
             ->selectRaw("case a.assessment->>'Passed' when 'true' then '通过' when 'false' then '未通过' else '历史未留存' end as check_label")
             ->selectRaw("to_char(a.submitted_at, 'YYYY-MM-DD HH24:MI:SS') as submitted, to_char(a.reviewed_at, 'YYYY-MM-DD HH24:MI:SS') as processed");
 
+        if ($withReviewFacts) {
+            ApplicationApprovalSnapshot::select($base)->addSelect('a.internal_note');
+        }
         return $this->connection->query()->fromSub($base, 'applications');
     }
 
