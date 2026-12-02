@@ -63,11 +63,16 @@ $platform = new BusinessConfigStore(new CustomerServiceContext($db, $http, $cont
     'platform', static function (array $change) use (&$audits): void { $audits[] = $change; }, static fn()=>true, static fn()=>true));
 $result = $switch($platform, true);
 $check($result['detail']['platform_authorized']);
+$check($calls === 0 && !$store->detail(['tenant_id'=>'1'])['modules']['customer_service']);
+$pref = static fn () => json_decode($db->table('wl_channel_configs')->where('tenant_id',1)->value('customer_service'),true)['white_label_enabled'];
+$check($pref() === false);
+$audits = [];
+$result = $switch($store, true);
 $check($result['detail']['modules']['customer_service'] && $calls === 1);
 $check($db->table('wl_site_modules')->where('module_code', 'customer_service')->count() === 2);
 $check(!$db->table('wl_site_modules')->where('site_id', 20)->where('module_code', 'customer_service')->exists());
-$check($db->table('wl_channel_configs')->value('updated_by') === 7);
-$check($db->table('wl_site_config_publications')->orderByDesc('publication_version')->value('published_by') === 'platform-admin:7');
+$check($db->table('wl_channel_configs')->value('updated_by') === 7 && $pref() === true);
+$check($db->table('wl_site_config_publications')->orderByDesc('publication_version')->value('published_by') === 'white-label-admin:7');
 $check((new CustomerService($context))->bound('1'));
 $stored = json_decode($db->table('wl_channel_configs')->value('customer_service'), true);
 $check($stored['provider'] === '6mm' && $stored['appKey'] === 'private-binding' && !array_key_exists('app_key_encrypted', $stored));
@@ -103,15 +108,29 @@ try { $context->assertActor(8); throw new RuntimeException('Actor mismatch accep
 catch (\InvalidArgumentException $e) { $check(true); }
 $check(!$switch($store, false)['detail']['modules']['customer_service']);
 $check($platform->detail(['tenant_id'=>'1'])['modules']['customer_service'] && $platform->listing([])['lists'][0]['modules']['customer_service']);
+$check(!$switch($platform, false)['detail']['platform_authorized'] && $pref() === false);
+$check($switch($platform, true)['detail']['platform_authorized'] && $pref() === false);
+$check(!$store->detail(['tenant_id'=>'1'])['modules']['customer_service'] && $calls === 2);
 $check($switch($store, true)['detail']['platform_authorized']);
+// A legacy active tenant has no remembered choice until the next click.
+$legacyActive = json_decode($db->table('wl_channel_configs')->where('tenant_id',1)->value('customer_service'),true);
+unset($legacyActive['white_label_enabled']);
+$db->table('wl_channel_configs')->where('tenant_id',1)->update(['customer_service'=>json_encode($legacyActive)]);
 $check(!$switch($platform, false)['detail']['platform_authorized']);
+$check($pref() === true);
 foreach ([10,11] as $id) {
     $payload = $db->table('wl_site_config_snapshots')->where('site_id',$id)->orderByDesc('config_version')->value('payload');
     $check(json_decode($payload,true)['entitlements'] === ['contract']);
 }
 try { $switch($store, true); throw new RuntimeException('Revoked tenant reopened service'); }
 catch (\Illuminate\Validation\ValidationException $e) { $check($calls === 4); }
+$check($switch($platform,true)['detail']['platform_authorized'] && $calls === 5);
+foreach ([10,11] as $id) {
+    $theme = json_decode($db->table('wl_site_config_themes')->where('site_id',$id)->orderByDesc('config_version')->value('payload'),true);
+    $check($theme['config']['channels']['support'] === ['provider'=>'6mm','publicWidgetId'=>'private-binding']);
+}
+$switch($platform,false);
 $db->table('wl_sites')->insert(['site_id'=>12,'tenant_id'=>1]);
 try { $switch($platform, true); throw new RuntimeException('Unpublished secondary accepted'); }
-catch (\Illuminate\Validation\ValidationException $e) { $check($calls === 4 && !$platform->detail(['tenant_id'=>'1'])['platform_authorized']); }
+catch (\Illuminate\Validation\ValidationException $e) { $check($calls === 6 && !$platform->detail(['tenant_id'=>'1'])['platform_authorized']); }
 echo "Tenant customer service: {$checks} checks passed\n";

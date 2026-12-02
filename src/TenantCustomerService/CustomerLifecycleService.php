@@ -50,6 +50,8 @@ final class CustomerLifecycleService
         else $this->table('wl_channel_configs')->insert($data + ['tenant_id' => $id, 'created_at' => $stamp]);
         // Never audit payloads, passwords, keys, HTTP bodies or exception text.
         $this->host->audit(['tenant_id' => $id, 'operation_id' => $config['operation']['id'],
+            'actor_type' => $config['operation']['actor_type'] ?? $this->host->actorType,
+            'requested_enabled' => $config['operation']['requested_enabled'] ?? $config['operation']['enabled'],
             'enabled' => $config['operation']['enabled'], 'status' => $config['operation']['status']], $stamp, 'businessConfig:publish');
     }
 
@@ -58,7 +60,7 @@ final class CustomerLifecycleService
         // Channel DTOs decode nested JSON as objects; business DTOs use arrays.
         $op = (array) ($config['operation'] ?? []);
         if (!$op || $op['status'] === 'completed') return null;
-        return ['status' => $op['status'], 'enabled' => $op['enabled'], 'message' => $op['message'] ?? '',
+        return ['status' => $op['status'], 'enabled' => $op['requested_enabled'] ?? $op['enabled'], 'message' => $op['message'] ?? '',
             'attempts' => $op['attempts'], 'retry_after' => $op['retry_after'] ?? null,
             'can_retry' => $op['status'] === 'confirmed' || (in_array($op['status'], ['pending', 'inflight'], true)
                 && $op['attempts'] < self::MAX_ATTEMPTS && \Carbon\CarbonImmutable::now()->timestamp >= ($op['retry_after'] ?? 0))];
@@ -82,11 +84,15 @@ final class CustomerLifecycleService
         $this->host->assertActor($operatorId);
         $this->host->assertCanPublish();
         $id = (string) $input['tenant_id'];
-        $enabled = $input['modules'][CustomerService::MODULE];
+        $requested = $input['modules'][CustomerService::MODULE];
         $attemptId = (string) Str::uuid();
-        $prepared = $this->host->db->transaction(function () use ($input, $id, $enabled, $operatorId, $preflight, $attemptId): array {
-            $preflight();
+        $prepared = $this->host->db->transaction(function () use ($input, $id, $requested, $operatorId, $preflight, $publish, $attemptId): array {
+            $current = $preflight();
             [$tenant, $row, $config] = $this->locked($id);
+            $platform = $this->host->actorType === 'platform';
+            // Lazy initialization: a legacy running module is the only reliable old preference.
+            $preference = $platform ? ($config['white_label_enabled'] ?? $current) === true : $requested;
+            $enabled = $platform ? $requested && $preference : $requested;
             if ($this->host->actorType === 'white_label' && ($config['platform_authorized'] ?? false) !== true) {
                 $this->reject('总后台尚未授权6MM客服');
             }
@@ -97,12 +103,27 @@ final class CustomerLifecycleService
                 if ($this->host->actorType === 'white_label' && ($old['actor_type'] ?? null) === 'platform') {
                     $this->reject('总后台客服操作待核验，请联系总后台');
                 }
-                if ($old['enabled'] !== $enabled) $this->reject('上次客服操作待核验，请先完成原操作，不能反向切换');
+                if (($old['requested_enabled'] ?? $old['enabled']) !== $requested) $this->reject('上次客服操作待核验，请先完成原操作，不能反向切换');
+                $enabled = $old['enabled']; // Retry the recorded remote action, including pre-upgrade operations.
                 if ($old['status'] === 'confirmed') return ['op' => $old, 'confirmed' => true];
                 if (\Carbon\CarbonImmutable::now()->timestamp < ($old['retry_after'] ?? 0)) $this->reject('客服操作处理中或重试冷却中，请稍后核验');
                 if ($old['attempts'] >= self::MAX_ATTEMPTS) $this->reject('客服操作已达重试上限，请联系管理员核验，勿反向切换');
             } elseif (in_array($config['status'] ?? '', ['pending', 'provisioning'], true)) {
                 $this->reject('原客服开户结果待确认，请先在渠道配置使用原资料核验');
+            }
+            $actor = $unresolved ? ($old['actor_type'] ?? $this->host->actorType) : $this->host->actorType;
+            $op = ['id' => $unresolved ? $old['id'] : (string) Str::uuid(), 'attempt_id' => $attemptId,
+                'actor_type' => $actor,
+                'enabled' => $enabled, 'requested_enabled' => $requested,
+                'white_label_enabled' => $unresolved
+                    ? ($old['white_label_enabled'] ?? ($old['enabled'] || ($actor === 'platform' && $current))) : $preference];
+            // No remote call for a grant/revoke that keeps service off. If a legacy
+            // binding may still be active remotely, confirm suspension before success.
+            if (!$unresolved && !$current && !$enabled && (($config['remote_status'] ?? '') === 'suspended'
+                || (($config['remote_status'] ?? '') !== 'active' && ($config['status'] ?? '') !== 'bound'))) {
+                $config['operation'] = $op + ['status'=>'confirmed', 'attempts'=>0];
+                $this->persist($id, $row, $config, $operatorId);
+                return ['result'=>$publish($op['id'], false)];
             }
             $this->host->assertReady();
             if (!$unresolved && $enabled && !(new CustomerService($this->host))->bound($id)) {
@@ -111,10 +132,10 @@ final class CustomerLifecycleService
             if ($unresolved) $payload = $old['payload'];
             elseif ($enabled) {
                 $name = trim($tenant->tenant_name);
-                $requested = $config['requested'] ?? [];
+                $defaults = $config['requested'] ?? [];
                 $payload = ['merchantId' => $config['merchant_id'] ?? '6mm_wl_'.$id, 'name' => $name,
                     'seatLimit' => 1, 'serviceEndAt' => \Carbon\CarbonImmutable::now($input['client_timezone'] ?? 'UTC')->addMonthNoOverflow()->format('Y-m-d\TH:i:sP'),
-                    'adminName' => $requested['adminName'] ?? $name, 'adminEmail' => strtolower(trim($requested['adminEmail'] ?? $name.'@6mm.com'))];
+                    'adminName' => $defaults['adminName'] ?? $name, 'adminEmail' => strtolower(trim($defaults['adminEmail'] ?? $name.'@6mm.com'))];
                 $this->host->validator->make($payload, ['merchantId' => ['required', 'string', 'max:64', 'regex:/^[A-Za-z0-9_-]+$/D'],
                     'name' => 'required|string|max:128', 'adminName' => 'required|string|max:64',
                     'adminEmail' => 'required|email:rfc|max:254', 'serviceEndAt' => 'required|date|after:now'])->validate();
@@ -127,9 +148,7 @@ final class CustomerLifecycleService
                 }
                 $payload = ['merchantId' => $config['merchant_id'], 'tenantId' => (int) $config['tenant_id'], 'reason' => $this->host->actorType === 'platform' ? '总后台关闭6MM客服' : '白标后台关闭6MM客服'];
             }
-            $op = ['id' => $unresolved ? $old['id'] : (string) Str::uuid(), 'attempt_id' => $attemptId,
-                'actor_type' => $unresolved ? ($old['actor_type'] ?? $this->host->actorType) : $this->host->actorType,
-                'enabled' => $enabled, 'status' => 'inflight', 'payload' => $payload,
+            $op += ['status' => 'inflight', 'payload' => $payload,
                 'attempts' => $unresolved ? $old['attempts'] + 1 : 1, 'uncertain' => (bool) $unresolved,
                 'retry_after' => \Carbon\CarbonImmutable::now()->timestamp + 45, 'message' => '客服操作处理中'];
             $config = array_replace($config, ['provider' => CustomerService::PROVIDER,
@@ -138,7 +157,9 @@ final class CustomerLifecycleService
             return ['op' => $op, 'confirmed' => false];
         }, 3);
 
+        if (isset($prepared['result'])) return $prepared['result'];
         $op = $prepared['op'];
+        $enabled = $op['enabled'];
         if (!$prepared['confirmed']) {
             $status = 'pending'; $message = '客服结果待核验，请稍后重试原操作'; $binding = null;
             $retryAfter = min(60, 2 ** $op['attempts']);
@@ -192,25 +213,30 @@ final class CustomerLifecycleService
             }, 3);
             if ($status !== 'confirmed') $this->reject($message);
         }
-        return $publish($op['id']);
+        return $publish($op['id'], $enabled);
     }
 
     /** Called in the same transaction as local module/snapshot publication. */
-    public function complete(string $id, string $operationId, int $operatorId): bool
+    public function complete(string $id, string $operationId, int $operatorId, bool $previouslyEnabled): bool
     {
         [, $row, $config] = $this->locked($id);
         if (($config['operation']['id'] ?? '') !== $operationId || ($config['operation']['status'] ?? '') !== 'confirmed') {
             $this->reject('客服操作尚未确认，不能发布');
         }
-        $grantChanged = false;
-        if ($this->host->actorType === 'platform' && ($config['operation']['actor_type'] ?? 'platform') === 'platform') {
-            $grantChanged = ($config['platform_authorized'] ?? null) !== $config['operation']['enabled'];
-            $config['platform_authorized'] = $config['operation']['enabled'];
+        $op = $config['operation'];
+        $isGrant = ($op['actor_type'] ?? $this->host->actorType) === 'platform';
+        $choice = $op['white_label_enabled'] ?? ($op['enabled'] || ($isGrant && $previouslyEnabled));
+        $changed = ($config['white_label_enabled'] ?? null) !== $choice;
+        $config['white_label_enabled'] = $choice;
+        if ($isGrant) {
+            $grant = $op['requested_enabled'] ?? $op['enabled'];
+            $changed = $changed || ($config['platform_authorized'] ?? null) !== $grant;
+            $config['platform_authorized'] = $grant;
         }
         $config['operation']['status'] = 'completed';
         unset($config['operation']['payload']);
         $this->persist($id, $row, $config, $operatorId);
-        return $grantChanged;
+        return $changed;
     }
 }
 

@@ -151,13 +151,17 @@ final class BusinessConfigStore
         $this->host->assertCanPublish();
         if (array_key_exists(CustomerService::MODULE, $input['modules']) && !($input['require_existing_customer_binding'] ?? false)) {
             if (!is_bool($input['modules'][CustomerService::MODULE])) $this->reject('客服模块参数无效');
-            return (new CustomerLifecycleService($this->host))->transition($input, $operatorId, function () use ($input): void {
+            return (new CustomerLifecycleService($this->host))->transition($input, $operatorId, function () use ($input): bool {
                 $this->writer()->lock();
-                [, $site, $version] = $this->context((string) $input['tenant_id']);
+                [, $site, $version, $target] = $this->context((string) $input['tenant_id']);
                 $this->assertVersion($site, $version, $input);
                 $this->secondaryCustomerSites((string)$input['tenant_id'], $site);
                 $this->assertCustomerClassification((string)$site->site_id);
-            }, fn (string $operationId) => $this->publishLocal($input, $operatorId, $operationId));
+                return in_array(CustomerService::MODULE, $target->entitlements, true);
+            }, function (string $operationId, bool $effective) use ($input, $operatorId): array {
+                $input['modules'][CustomerService::MODULE] = $effective;
+                return $this->publishLocal($input, $operatorId, $operationId);
+            });
         }
         return $this->publishLocal($input, $operatorId);
     }
@@ -201,7 +205,8 @@ final class BusinessConfigStore
                 if (in_array($code, $target->entitlements, true) === $enabled) continue;
                 $this->writeModule((int)$site->site_id, $code, $enabled);
             }
-            $grantChanged = $operationId && (new CustomerLifecycleService($this->host))->complete((string) $input['tenant_id'], $operationId, $operatorId);
+            $grantChanged = $operationId && (new CustomerLifecycleService($this->host))->complete((string) $input['tenant_id'], $operationId, $operatorId,
+                in_array(CustomerService::MODULE, $target->entitlements, true));
             $result = $this->writer()->append((int)$input['tenant_id'], (int)$site->site_id, $version, $operatorId,
                 $this->host->actorReference(), $input['reason']);
             foreach ($secondary as $siteId => $siteVersion) {
@@ -243,7 +248,9 @@ final class BusinessConfigStore
     public function toggleCustomer(array $input, int $operatorId): array
     {
         $input['modules'] = [CustomerService::MODULE => $input['enabled']];
-        $input['reason'] = $input['enabled'] ? '开启6MM客服（未开户时自动开通）' : '关闭6MM客服';
+        $input['reason'] = $this->host->actorType === 'platform'
+            ? ($input['enabled'] ? '授权6MM客服，恢复白标选择' : '撤销6MM客服授权')
+            : ($input['enabled'] ? '开启6MM客服（未开户时自动开通）' : '关闭6MM客服');
         $result = $this->publish($input, $operatorId);
         return $result + ['detail' => $this->detail(['tenant_id' => $input['tenant_id']])];
     }
