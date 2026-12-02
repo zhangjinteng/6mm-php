@@ -17,7 +17,7 @@ if ($zip->open($path, ZipArchive::CREATE | ZipArchive::EXCL) !== true) throw new
 $manifest = json_decode(file_get_contents($root.'/composer.json'), true, 512, JSON_THROW_ON_ERROR);
 $manifest['version'] = $version;
 $zip->addFromString('composer.json', json_encode($manifest, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR)."\n");
-foreach (['src', 'database', 'docs'] as $directory) {
+foreach (['src', 'database', 'docs', 'tests/fixtures'] as $directory) {
     if (!is_dir($root.'/'.$directory)) continue;
     $files = new RecursiveIteratorIterator(new RecursiveDirectoryIterator($root.'/'.$directory, FilesystemIterator::SKIP_DOTS));
     foreach ($files as $file) if ($file->isFile()) $zip->addFile($file->getPathname(), substr($file->getPathname(), strlen($root) + 1));

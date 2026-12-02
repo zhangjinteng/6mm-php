@@ -6,5 +6,5 @@ interface BindingDns
 {
     public function zone(string $domain): string;
     public function records(object $binding): array;
-    public function verify(object $binding): void;
+    public function verify(object $binding, bool $ownershipOnly = false): void;
 }

@@ -73,8 +73,11 @@ final class DomainBindings
         $this->site($tenant,$site);
         return $this->scoped($tenant,$site)->orderBy('created_at')->get()->map(function($b) {
             $waiting = $b->status === 'waiting_for_dns';
-            $records = $waiting ? $this->dns->records($b) : [];
+            $records = $this->dns->records($b);
+            $details = json_decode((string)($b->upstream_details ?? ''),true) ?: [];
             return ['domain'=>$b->domain,'status'=>$waiting && !$records ? 'waiting_for_platform_ips' : $b->status,
+                'ownershipVerified'=>!empty($details['ownershipVerified']) || in_array($b->status, ['creating','provisioning','pending_validation','deploying','publishing','active','certificate_error'],true),
+                'progress'=>(object)array_intersect_key($details,array_flip(['certificateStatus','deploymentStatus','domainStatus'])),
                 'dnsRecords'=>$records,'error'=>$b->last_error,'retryable'=>!$b->next_check_at && (int)$b->attempts>=10];
         })->all();
     }
@@ -125,6 +128,18 @@ final class DomainBindings
         $this->dns->verify($b);
         $this->rows()->where('binding_id',$b->binding_id)->where('status','waiting_for_dns')
             ->update(['status'=>'creating','actor_type'=>$this->actor,'operator_id'=>$operator,'next_check_at'=>$this->now(),'updated_at'=>$this->now()]);
+    }
+
+    public function verifyOwnership(int $tenant,int $site,string $domain): void
+    {
+        $this->site($tenant,$site);
+        $b=$this->scoped($tenant,$site)->where('domain',DomainDns::normalize($domain))->first();
+        if (!$b) $this->fail('绑定不存在');
+        if ($b->status !== 'waiting_for_dns') return;
+        $this->dns->verify($b,true);
+        // No Lambda job is scheduled here. Final verification rechecks both records.
+        $this->rows()->where('binding_id',$b->binding_id)->where('status','waiting_for_dns')
+            ->update(['upstream_details'=>json_encode(['ownershipVerified'=>true]),'updated_at'=>$this->now()]);
     }
 
     public function remove(int $tenant,int $site,int $operator,string $domain,callable $publish): void

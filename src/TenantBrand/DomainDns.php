@@ -51,7 +51,7 @@ final class DomainDns implements BindingDns
         ];
     }
 
-    public function verify(object $b): void
+    public function verify(object $b, bool $ownershipOnly = false): void
     {
         $records = $this->records($b);
         if (!$records) throw new DomainConfigException('平台固定 IP 尚未就绪');
@@ -69,6 +69,7 @@ final class DomainDns implements BindingDns
         if (!$servers) throw new DomainConfigException('未找到可访问的公网权威 DNS 服务器');
         $resolver = new Resolver(['nameservers'=>array_slice(array_values($servers),0,2),'timeout'=>2,'recurse'=>false]);
         foreach ($records as $record) {
+            if ($ownershipOnly && $record['type'] !== 'TXT') continue;
             $fqdn = ($record['name'] === '@' ? '' : $record['name'].'.').$b->dns_zone;
             try {
                 $reply = $resolver->query($fqdn, $record['type']);

@@ -26,7 +26,7 @@ $dns=new class implements BindingDns {
     public bool $ready=false;
     public function zone(string $d):string {return str_ends_with($d,'.delegated.example.com') ? 'delegated.example.com' : 'example.com';}
     public function records(object $b):array {return [['type'=>'TXT']];}
-    public function verify(object $b):void {if (!$this->ready) throw new DomainConfigException('missing TXT');}
+    public function verify(object $b,bool $ownershipOnly=false):void {if (!$ownershipOnly && !$this->ready) throw new DomainConfigException('missing routing record');}
 };
 $p=new DomainBindings($db,$dns,'platform',''); $w=new DomainBindings($db,$dns,'white_label','');
 $domain='shop.example.com'; $rows=$db->table('wl_domain_bindings');
@@ -40,7 +40,9 @@ check($p->listing(1,10)===[],'no legacy markers');
 denied(fn()=>$w->listing(1,20)); denied(fn()=>$p->prepare(1,10,9,'elsewhere.example'));
 $w->prepare(1,10,9,'Shop.Example.com.'); $p->prepare(1,10,9,$domain);
 $id=$rows->value('binding_id'); check($rows->count()===1,'dedup across apps'); denied(fn()=>$p->prepare(2,20,8,$domain));
-denied(fn()=>$p->verify(1,10,9,$domain)); check($p->sweep($never,$never,$never)===0,'no AWS before proof');
+$p->verifyOwnership(1,10,$domain);
+check($w->listing(1,10)[0]['ownershipVerified'] && $rows->value('status')==='waiting_for_dns','TXT verification resumes across hosts without scheduling Lambda');
+denied(fn()=>$p->verify(1,10,9,$domain)); check($p->sweep($never,$never,$never)===0,'no AWS before routing proof');
 denied(fn()=>$db->transaction(fn()=>$p->guardSave(['tenant_id'=>1,'site_id'=>10,'domains'=>[['domain'=>$domain,'is_primary'=>true]]])));
 $dns->ready=true; $w->verify(1,10,9,$domain);
 $w->sweep(fn()=>throw new RuntimeException('timeout'),$pub,static fn()=>null);
