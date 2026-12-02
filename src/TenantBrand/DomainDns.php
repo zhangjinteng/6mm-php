@@ -8,6 +8,9 @@ use NetDNS2\RR;
 
 final class DomainDns implements BindingDns
 {
+    // Legacy proofs are unprefixed hex and remain valid only at the original hostname.
+    public const ZONE_PROOF_PREFIX = 'zone-v1-';
+
     public function __construct(private array $config) {}
 
     public static function normalize(string $domain): string
@@ -39,8 +42,11 @@ final class DomainDns implements BindingDns
         if ($apex && (!($this->config['apex_ready'] ?? false) || count($ips) !== 3 ||
             array_filter($ips, fn($ip)=>!filter_var($ip,FILTER_VALIDATE_IP,FILTER_FLAG_IPV4|FILTER_FLAG_GLOBAL_RANGE)))) return [];
         $name = $apex ? '@' : substr($b->domain,0,-strlen($b->dns_zone)-1);
+        $zoneProof = str_starts_with($b->ownership_token, self::ZONE_PROOF_PREFIX);
         return [
-            ['type'=>'TXT','name'=>$apex ? '_6mm-verify' : '_6mm-verify.'.$name,'values'=>[$b->ownership_token]],
+            ['type'=>'TXT','name'=>($apex || $zoneProof) ? '_6mm-verify' : '_6mm-verify.'.$name,
+                'values'=>[$zoneProof ? substr($b->ownership_token,strlen(self::ZONE_PROOF_PREFIX)) : $b->ownership_token]]
+                + ($zoneProof ? ['ownershipZone'=>$b->dns_zone] : []),
             ['type'=>$apex ? 'A':'CNAME','name'=>$name,'values'=>$apex ? $ips : [strtolower(rtrim($this->config['cname_target'],'.'))]]
         ];
     }

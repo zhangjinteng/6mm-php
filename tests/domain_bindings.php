@@ -24,7 +24,7 @@ foreach ([
 ] as $sql) $db->statement($sql);
 $dns=new class implements BindingDns {
     public bool $ready=false;
-    public function zone(string $d):string {return 'example.com';}
+    public function zone(string $d):string {return str_ends_with($d,'.delegated.example.com') ? 'delegated.example.com' : 'example.com';}
     public function records(object $b):array {return [['type'=>'TXT']];}
     public function verify(object $b):void {if (!$this->ready) throw new DomainConfigException('missing TXT');}
 };
@@ -102,5 +102,26 @@ $b=(object)['domain'=>'brand.co.uk','dns_zone'=>'brand.co.uk','ownership_token'=
 check((new DomainDns([]))->records($b)===[],'apex pending');
 check((new DomainDns($cfg))->records($b)[1]['name']==='@','apex A records');
 $b->domain='shop.brand.co.uk'; check((new DomainDns($cfg))->records($b)[1]['name']==='shop','zone-relative CNAME');
+check((new DomainDns($cfg))->records($b)[0]===['type'=>'TXT','name'=>'_6mm-verify.shop','values'=>['abc']],'pending legacy hostname proof unchanged');
+$proofFor=fn(int $tenant,string $host)=>$db->table('wl_domain_bindings')->where('tenant_id',$tenant)->where('domain',$host)->first();
+$one=$proofFor(3,'one.example.com'); $two=$proofFor(3,'two.example.com');
+$proof=(new DomainDns($cfg))->records($two);
+check($proof[0]['name']==='_6mm-verify' && $proof[0]['ownershipZone']==='example.com' && $proof[1]['name']==='two','TXT at zone, CNAME at new hostname');
+check($one->ownership_token===$two->ownership_token && $proofFor(3,'three.example.com')->ownership_token===$two->ownership_token,'same tenant and zone reuse TXT across actors, even after deletion');
+check($proofFor(4,'other.example.com')->ownership_token!==$two->ownership_token,'separate tenants cannot share proof');
+$p->prepare(4,40,8,'host.delegated.example.com');
+$delegated=$proofFor(4,'host.delegated.example.com');
+check($delegated->ownership_token!==$proofFor(4,'other.example.com')->ownership_token && (new DomainDns($cfg))->records($delegated)[0]['ownershipZone']==='delegated.example.com','delegated zone needs its own proof');
+$w->verify(3,30,8,'three.example.com');
+$dns->ready=false;
+denied(fn()=>$p->verify(3,30,8,'two.example.com'));
+check($proofFor(3,'two.example.com')->status==='waiting_for_dns','reuse never bypasses live DNS checks');
+$db->statement("insert into wl_tenants(tenant_id) values (5)");
+$db->statement("insert into wl_sites values(50,5,'enabled')");
+$legacyToken=bin2hex(random_bytes(24));
+$db->table('wl_domain_bindings')->insert(['binding_id'=>'old-apex','tenant_id'=>5,'site_id'=>50,'domain'=>'example.com',
+    'dns_zone'=>'example.com','ownership_token'=>$legacyToken,'status'=>'active']);
+$p->prepare(5,50,9,'after-apex.example.com');
+check((new DomainDns($cfg))->records($proofFor(5,'after-apex.example.com'))[0]['values']===[$legacyToken],'old apex TXT remains usable at its original name');
 denied(fn()=>DomainDns::normalize('*.example.com')); check(DomainDns::normalize('bücher.example')==='xn--bcher-kva.example','IDNA');
 echo "OK: shared binding lifecycle, isolation, retry, publication, deletion, DNS records and legacy preservation\n";

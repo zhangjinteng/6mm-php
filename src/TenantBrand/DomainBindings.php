@@ -99,9 +99,21 @@ final class DomainBindings
                 $this->fail('该白标最近 24 小时已发起 '.self::NEW_BINDINGS_PER_24H.' 次新绑定，请稍后再试');
             }
             $this->rows()->insert(['binding_id'=>(string)Str::uuid(),'tenant_id'=>$tenant,'site_id'=>$site,'domain'=>$domain,
-                'dns_zone'=>$zone,'ownership_token'=>bin2hex(random_bytes(24)),'status'=>'waiting_for_dns',
+                'dns_zone'=>$zone,'ownership_token'=>$this->zoneProof($tenant,$zone),'status'=>'waiting_for_dns',
                 'actor_type'=>$this->actor,'operator_id'=>$operator,'created_at'=>$this->now(),'updated_at'=>$this->now()]);
         });
+    }
+
+    // Called under the tenant row lock. Unlinking a host does not rotate the zone proof.
+    private function zoneProof(int $tenant,string $zone): string
+    {
+        $scope = $this->rows()->where('tenant_id',$tenant)->where('dns_zone',$zone);
+        $proof = (clone $scope)->where('ownership_token','like',DomainDns::ZONE_PROOF_PREFIX.'%')
+            ->orderBy('created_at')->value('ownership_token');
+        if ($proof !== null) return $proof;
+        // Only an old apex binding already used the same TXT name. Never promote a sibling's proof.
+        $apex = $scope->where('domain',$zone)->orderByDesc('created_at')->value('ownership_token');
+        return DomainDns::ZONE_PROOF_PREFIX.(is_string($apex) && preg_match('/^[0-9a-f]{48}$/D',$apex) ? $apex : bin2hex(random_bytes(24)));
     }
 
     public function verify(int $tenant,int $site,int $operator,string $domain): void
