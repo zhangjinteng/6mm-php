@@ -87,10 +87,16 @@ final class CustomerLifecycleService
         $prepared = $this->host->db->transaction(function () use ($input, $id, $enabled, $operatorId, $preflight, $attemptId): array {
             $preflight();
             [$tenant, $row, $config] = $this->locked($id);
+            if ($this->host->actorType === 'white_label' && ($config['platform_authorized'] ?? false) !== true) {
+                $this->reject('总后台尚未授权6MM客服');
+            }
             if (!empty($config['provider']) && !CustomerService::isProvider($config['provider'])) $this->reject('已有其他客服配置，不能覆盖');
             $old = $config['operation'] ?? null;
             $unresolved = $old && in_array($old['status'], ['inflight', 'pending', 'confirmed'], true);
             if ($unresolved) {
+                if ($this->host->actorType === 'white_label' && ($old['actor_type'] ?? null) === 'platform') {
+                    $this->reject('总后台客服操作待核验，请联系总后台');
+                }
                 if ($old['enabled'] !== $enabled) $this->reject('上次客服操作待核验，请先完成原操作，不能反向切换');
                 if ($old['status'] === 'confirmed') return ['op' => $old, 'confirmed' => true];
                 if (\Carbon\CarbonImmutable::now()->timestamp < ($old['retry_after'] ?? 0)) $this->reject('客服操作处理中或重试冷却中，请稍后核验');
@@ -122,6 +128,7 @@ final class CustomerLifecycleService
                 $payload = ['merchantId' => $config['merchant_id'], 'tenantId' => (int) $config['tenant_id'], 'reason' => $this->host->actorType === 'platform' ? '总后台关闭6MM客服' : '白标后台关闭6MM客服'];
             }
             $op = ['id' => $unresolved ? $old['id'] : (string) Str::uuid(), 'attempt_id' => $attemptId,
+                'actor_type' => $unresolved ? ($old['actor_type'] ?? $this->host->actorType) : $this->host->actorType,
                 'enabled' => $enabled, 'status' => 'inflight', 'payload' => $payload,
                 'attempts' => $unresolved ? $old['attempts'] + 1 : 1, 'uncertain' => (bool) $unresolved,
                 'retry_after' => \Carbon\CarbonImmutable::now()->timestamp + 45, 'message' => '客服操作处理中'];
@@ -189,15 +196,21 @@ final class CustomerLifecycleService
     }
 
     /** Called in the same transaction as local module/snapshot publication. */
-    public function complete(string $id, string $operationId, int $operatorId): void
+    public function complete(string $id, string $operationId, int $operatorId): bool
     {
         [, $row, $config] = $this->locked($id);
         if (($config['operation']['id'] ?? '') !== $operationId || ($config['operation']['status'] ?? '') !== 'confirmed') {
             $this->reject('客服操作尚未确认，不能发布');
         }
+        $grantChanged = false;
+        if ($this->host->actorType === 'platform' && ($config['operation']['actor_type'] ?? 'platform') === 'platform') {
+            $grantChanged = ($config['platform_authorized'] ?? null) !== $config['operation']['enabled'];
+            $config['platform_authorized'] = $config['operation']['enabled'];
+        }
         $config['operation']['status'] = 'completed';
         unset($config['operation']['payload']);
         $this->persist($id, $row, $config, $operatorId);
+        return $grantChanged;
     }
 }
 

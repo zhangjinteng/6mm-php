@@ -17,7 +17,7 @@ $db->statement('CREATE TABLE wl_site_modules (site_id integer, module_code text,
 $db->statement("CREATE TABLE wl_channel_configs (tenant_id integer PRIMARY KEY, customer_service text DEFAULT '{}', updated_by integer, created_at text, updated_at text)");
 $db->statement('CREATE TABLE wl_config_snapshots (snapshot_version integer PRIMARY KEY, schema_version integer, payload text, payload_sha256 text, previous_snapshot_version integer, rollback_of_snapshot_version integer, published_by text, publish_reason text, published_at text)');
 $sites = [];
-foreach ([10, 20] as $id) {
+foreach ([10, 11, 20] as $id) {
     $tenant = $id === 20 ? 2 : 1;
     $db->table('wl_sites')->insert(['site_id' => $id, 'tenant_id' => $tenant, 'site_name' => 'Site'.$id, 'entitlement_version' => 3]);
     $db->table('wl_site_modules')->insert(['site_id' => $id, 'module_code' => 'contract', 'module_type' => 'business', 'enabled' => true]);
@@ -34,6 +34,8 @@ $http = new Http(); $calls = 0;
 $http->fake(function ($request) use ($db, &$calls) {
     if ($db->transactionLevel() !== 0) throw new RuntimeException('HTTP under transaction');
     ++$calls;
+    if (str_ends_with($request->url(), '/close')) return (new Http())->response(['code'=>0,'data'=>[
+        'merchantId'=>'6mm_wl_1','tenantId'=>123,'status'=>'suspended','changed'=>false]],200);
     return (new Http())->response(['code' => 0, 'data' => ['created' => true, 'tenantId' => 123, 'appKey' => 'private-binding']], 200);
 });
 $audits = [];
@@ -50,12 +52,22 @@ try { $store->toggleCustomer(['tenant_id' => '1', 'site_id' => '10', 'expected_e
 catch (\Illuminate\Validation\ValidationException $e) { $check($calls === 0); }
 $contract->update(['enabled' => true]);
 $check(!$store->detail(['tenant_id' => '1'])['modules']['customer_service']);
-$result = $store->toggleCustomer(['tenant_id' => '1', 'site_id' => '10', 'expected_entitlement_version' => '3', 'expected_config_version' => '8', 'enabled' => true], 7);
+$switch = static function (BusinessConfigStore $actor, bool $enabled): array {
+    $detail = $actor->detail(['tenant_id'=>'1']);
+    return $actor->toggleCustomer(['tenant_id'=>'1','site_id'=>'10','expected_entitlement_version'=>$detail['entitlement_version'],
+        'expected_config_version'=>$detail['config_version'],'enabled'=>$enabled], 7);
+};
+try { $switch($store, true); throw new RuntimeException('White label granted itself access'); }
+catch (\Illuminate\Validation\ValidationException $e) { $check($calls === 0 && !$db->table('wl_channel_configs')->exists()); }
+$platform = new BusinessConfigStore(new CustomerServiceContext($db, $http, $context->validator, null, 'private-api', 'fingerprint', 7,
+    'platform', static function (array $change) use (&$audits): void { $audits[] = $change; }, static fn()=>true, static fn()=>true));
+$result = $switch($platform, true);
+$check($result['detail']['platform_authorized']);
 $check($result['detail']['modules']['customer_service'] && $calls === 1);
-$check($db->table('wl_site_modules')->where('module_code', 'customer_service')->count() === 1);
+$check($db->table('wl_site_modules')->where('module_code', 'customer_service')->count() === 2);
 $check(!$db->table('wl_site_modules')->where('site_id', 20)->where('module_code', 'customer_service')->exists());
-$check($db->table('wl_channel_configs')->value('updated_by') === null);
-$check($db->table('wl_site_config_publications')->orderByDesc('publication_version')->value('published_by') === 'white-label-admin:7');
+$check($db->table('wl_channel_configs')->value('updated_by') === 7);
+$check($db->table('wl_site_config_publications')->orderByDesc('publication_version')->value('published_by') === 'platform-admin:7');
 $check((new CustomerService($context))->bound('1'));
 $stored = json_decode($db->table('wl_channel_configs')->value('customer_service'), true);
 $check($stored['provider'] === '6mm' && $stored['appKey'] === 'private-binding' && !array_key_exists('app_key_encrypted', $stored));
@@ -89,7 +101,17 @@ try { $store->toggleCustomer(['tenant_id' => '1', 'site_id' => '10', 'expected_e
 catch (\Illuminate\Validation\ValidationException $e) { $check($calls === 1); }
 try { $context->assertActor(8); throw new RuntimeException('Actor mismatch accepted'); }
 catch (\InvalidArgumentException $e) { $check(true); }
-$db->table('wl_sites')->insert(['site_id'=>11,'tenant_id'=>1]);
-try { $store->toggleCustomer(['tenant_id'=>'1','site_id'=>'10','expected_entitlement_version'=>'4','expected_config_version'=>'9','enabled'=>false],7); throw new RuntimeException('Multi-site operation accepted'); }
-catch (\Illuminate\Validation\ValidationException $e) { $check($calls === 1 && $db->table('wl_site_config_publications')->count() === 2); }
+$check(!$switch($store, false)['detail']['modules']['customer_service']);
+$check($platform->detail(['tenant_id'=>'1'])['modules']['customer_service'] && $platform->listing([])['lists'][0]['modules']['customer_service']);
+$check($switch($store, true)['detail']['platform_authorized']);
+$check(!$switch($platform, false)['detail']['platform_authorized']);
+foreach ([10,11] as $id) {
+    $payload = $db->table('wl_site_config_snapshots')->where('site_id',$id)->orderByDesc('config_version')->value('payload');
+    $check(json_decode($payload,true)['entitlements'] === ['contract']);
+}
+try { $switch($store, true); throw new RuntimeException('Revoked tenant reopened service'); }
+catch (\Illuminate\Validation\ValidationException $e) { $check($calls === 4); }
+$db->table('wl_sites')->insert(['site_id'=>12,'tenant_id'=>1]);
+try { $switch($platform, true); throw new RuntimeException('Unpublished secondary accepted'); }
+catch (\Illuminate\Validation\ValidationException $e) { $check($calls === 4 && !$platform->detail(['tenant_id'=>'1'])['platform_authorized']); }
 echo "Tenant customer service: {$checks} checks passed\n";

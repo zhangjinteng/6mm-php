@@ -80,9 +80,13 @@ final class BusinessConfigStore
                     if ($module->updated_at && (!$updated || strtotime($module->updated_at) > strtotime($updated))) $updated = $module->updated_at;
                 }
             }
+            $customer = json_decode($customers->get($tenant->tenant_id, '{}'), true, 512, JSON_THROW_ON_ERROR);
+            if ($this->host->actorType === 'platform' && array_key_exists('platform_authorized', $customer)) {
+                $flags[CustomerService::MODULE] = $customer['platform_authorized'] === true;
+            }
             return ['tenant_id' => (string) $tenant->tenant_id, 'tenant_name' => $tenant->tenant_name,
                 'site_id' => $site ? (string) $site->site_id : null, 'modules' => $flags,
-                'customer_operation' => CustomerLifecycleService::publicOperation(json_decode($customers->get($tenant->tenant_id, '{}'), true, 512, JSON_THROW_ON_ERROR)),
+                'customer_operation' => CustomerLifecycleService::publicOperation($customer),
                 'enabled_count' => count(array_filter($flags)), 'updated_at' => $updated];
         })->all()];
     }
@@ -98,6 +102,12 @@ final class BusinessConfigStore
     private function context(string $tenantId): array
     {
         [$tenant, $site] = $this->tenantSite($tenantId);
+        [$version, $target] = $this->siteContext($tenantId, $site);
+        return [$tenant, $site, $version, $target];
+    }
+
+    private function siteContext(string $tenantId, object $site): array
+    {
         [$version, $target] = $this->writer()->latest((int)$tenantId, (int)$site->site_id);
         if (!$target) $this->reject('默认站点尚未进入发布快照，请先完成站点初始化');
         $enabled = $this->businessModules()->where('site_id', $site->site_id)->where('enabled', true)->distinct()->pluck('module_code')->all();
@@ -110,7 +120,7 @@ final class BusinessConfigStore
         if ($enabled !== $published || (string) $target->entitlementVersion !== (string) $site->entitlement_version) {
             $this->reject('模块表与已发布快照不一致，请先核对配置');
         }
-        return [$tenant, $site, $version, $target];
+        return [$version, $target];
     }
 
     public function detail(array $input): array
@@ -120,12 +130,19 @@ final class BusinessConfigStore
             ->whereIn('module_code', self::MODULES)->where('enabled', true)->pluck('module_code')->all();
         // The snapshot supplies only the concurrency token, never the displayed flags.
         $version = (int) $this->table('wl_site_config_snapshots')->where('site_id', $site->site_id)->max('config_version');
+        $json = $this->table('wl_channel_configs')->where('tenant_id', $tenant->tenant_id)->value('customer_service');
+        $config = $json ? json_decode($json, true, 512, JSON_THROW_ON_ERROR) : [];
+        $flags = array_replace(array_fill_keys(self::MODULES, false), array_fill_keys($enabled, true));
+        if ($this->host->actorType === 'platform' && array_key_exists('platform_authorized', $config)) {
+            $flags[CustomerService::MODULE] = $config['platform_authorized'] === true;
+        }
         return ['tenant_id' => (string) $tenant->tenant_id, 'tenant_name' => $tenant->tenant_name,
             'site_id' => (string) $site->site_id, 'site_name' => $site->site_name,
             'entitlement_version' => (string) $site->entitlement_version,
             'snapshot_version' => (string)$version, 'config_version' => (string)$version,
-            'customer_operation' => (new CustomerLifecycleService($this->host))->operation((string) $tenant->tenant_id),
-            'modules' => array_replace(array_fill_keys(self::MODULES, false), array_fill_keys($enabled, true))];
+            'platform_authorized' => ($config['platform_authorized'] ?? false) === true,
+            'customer_operation' => CustomerLifecycleService::publicOperation($config),
+            'modules' => $flags];
     }
 
     public function publish(array $input, int $operatorId): array
@@ -138,7 +155,7 @@ final class BusinessConfigStore
                 $this->writer()->lock();
                 [, $site, $version] = $this->context((string) $input['tenant_id']);
                 $this->assertVersion($site, $version, $input);
-                $this->assertSingleCustomerSite((string)$input['tenant_id']);
+                $this->secondaryCustomerSites((string)$input['tenant_id'], $site);
                 $this->assertCustomerClassification((string)$site->site_id);
             }, fn (string $operationId) => $this->publishLocal($input, $operatorId, $operationId));
         }
@@ -146,11 +163,15 @@ final class BusinessConfigStore
     }
 
     /** Validate every affected site before HTTP and again before committing publication. */
-    private function assertSingleCustomerSite(string $tenantId): void
+    private function secondaryCustomerSites(string $tenantId, object $primary): array
     {
-        if ($this->table('wl_sites')->where('tenant_id', $tenantId)->count() !== 1) {
-            $this->reject('客服开关作用于整个租户，暂不支持多站点发布');
+        $targets = [];
+        foreach ($this->table('wl_sites')->where('tenant_id', $tenantId)->where('site_id', '<>', $primary->site_id)->orderBy('site_id')->get() as $site) {
+            $this->assertCustomerClassification((string)$site->site_id);
+            [$version] = $this->siteContext($tenantId, $site);
+            $targets[$site->site_id] = $version;
         }
+        return $targets;
     }
 
     private function publishLocal(array $input, int $operatorId, ?string $operationId = null): array
@@ -165,7 +186,8 @@ final class BusinessConfigStore
             }
             if (array_key_exists(CustomerService::MODULE, $input['modules'])) $this->assertCustomerClassification((string) $site->site_id);
             if (($input['modules'][CustomerService::MODULE] ?? false) === true && !(new CustomerService($this->host))->bound((string) $input['tenant_id'])) $this->reject('客服账号尚未绑定，不能开启业务');
-            if (array_key_exists(CustomerService::MODULE, $input['modules'])) $this->assertSingleCustomerSite((string)$input['tenant_id']);
+            $secondary = array_key_exists(CustomerService::MODULE, $input['modules'])
+                ? $this->secondaryCustomerSites((string)$input['tenant_id'], $site) : [];
             foreach ($input['modules'] as $code => $enabled) {
                 if (!in_array($code, self::MODULES, true) || !is_bool($enabled)) $this->reject('模块参数无效');
             }
@@ -177,19 +199,32 @@ final class BusinessConfigStore
             foreach ($input['modules'] as $code => $enabled) {
                 if (!in_array($code, self::MODULES, true) || !is_bool($enabled)) $this->reject('模块参数无效');
                 if (in_array($code, $target->entitlements, true) === $enabled) continue;
-                $existing = $this->businessModules()->where('site_id', $site->site_id)->where('module_code', $code);
-                if ($existing->exists()) {
-                    $existing->update(['enabled' => $enabled, 'updated_at' => \Carbon\CarbonImmutable::now()]);
-                } else {
-                    $this->table('wl_site_modules')->insert(['site_id' => $site->site_id, 'module_code' => $code,
-                        'module_type' => 'business', 'enabled' => $enabled, 'created_at' => \Carbon\CarbonImmutable::now(), 'updated_at' => \Carbon\CarbonImmutable::now()]);
-                }
+                $this->writeModule((int)$site->site_id, $code, $enabled);
             }
-            if ($operationId) (new CustomerLifecycleService($this->host))->complete((string) $input['tenant_id'], $operationId, $operatorId);
+            $grantChanged = $operationId && (new CustomerLifecycleService($this->host))->complete((string) $input['tenant_id'], $operationId, $operatorId);
             $result = $this->writer()->append((int)$input['tenant_id'], (int)$site->site_id, $version, $operatorId,
                 $this->host->actorReference(), $input['reason']);
+            foreach ($secondary as $siteId => $siteVersion) {
+                $this->writeModule((int)$siteId, CustomerService::MODULE, $input['modules'][CustomerService::MODULE]);
+                $other = $this->writer()->append((int)$input['tenant_id'], (int)$siteId, $siteVersion, $operatorId,
+                    $this->host->actorReference(), $input['reason']);
+                $result['changed'] = $result['changed'] || $other['changed'];
+                $result['publication_version'] = $other['publication_version'];
+            }
+            $result['changed'] = $result['changed'] || $grantChanged;
             return $result + ['entitlement_version'=>(string)$this->table('wl_sites')->where('site_id',$site->site_id)->value('entitlement_version')];
         }, 3);
+    }
+
+    private function writeModule(int $siteId, string $code, bool $enabled): void
+    {
+        $row = $this->businessModules()->where('site_id', $siteId)->where('module_code', $code);
+        $old = $row->first(['enabled']);
+        if ((bool)($old->enabled ?? false) === $enabled) return;
+        $now = \Carbon\CarbonImmutable::now();
+        if ($old) $row->update(['enabled' => $enabled, 'updated_at' => $now]);
+        else $this->table('wl_site_modules')->insert(['site_id' => $siteId, 'module_code' => $code,
+            'module_type' => 'business', 'enabled' => $enabled, 'created_at' => $now, 'updated_at' => $now]);
     }
 
     private function assertVersion(object $site, int $version, array $input): void
