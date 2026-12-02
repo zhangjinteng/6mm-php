@@ -31,8 +31,17 @@ publicationFixture($db,$sites);
 foreach ($sites as $site) $db->table('wl_site_domains')->insert(['site_id'=>$site['siteId'],'domain'=>$site['domains'][0], 'is_primary'=>true]);
 $checks = 0; $check = static function (bool $ok) use (&$checks): void { ++$checks; if (!$ok) throw new RuntimeException('Customer check #'.$checks.' failed'); };
 $http = new Http(); $calls = 0;
-$http->fake(function ($request) use ($db, &$calls) {
+$lookups = 0;
+$workspace = ['merchantId'=>'6mm_wl_1','tenantId'=>123,'status'=>'active','serviceAvailable'=>true];
+$lookupHttp = 200;
+$http->fake(function ($request) use ($db, &$calls, &$lookups, &$workspace, &$lookupHttp) {
     if ($db->transactionLevel() !== 0) throw new RuntimeException('HTTP under transaction');
+    if (!$request->hasHeader('X-Api-Key', 'private-api')) throw new RuntimeException('Wrong auth header');
+    if ($request->method() === 'GET') {
+        ++$lookups;
+        if ($request->url() !== 'https://widget.chatvow.com/api/v1/integrations/tenants/6mm_wl_1') throw new RuntimeException('Wrong lookup URL');
+        return (new Http())->response(['code'=>0,'data'=>$workspace],$lookupHttp);
+    }
     ++$calls;
     if (str_ends_with($request->url(), '/close')) return (new Http())->response(['code'=>0,'data'=>[
         'merchantId'=>'6mm_wl_1','tenantId'=>123,'status'=>'suspended','changed'=>false]],200);
@@ -110,7 +119,7 @@ $check(!$switch($store, false)['detail']['modules']['customer_service']);
 $check($platform->detail(['tenant_id'=>'1'])['modules']['customer_service'] && $platform->listing([])['lists'][0]['modules']['customer_service']);
 $check(!$switch($platform, false)['detail']['platform_authorized'] && $pref() === false);
 $check($switch($platform, true)['detail']['platform_authorized'] && $pref() === false);
-$check(!$store->detail(['tenant_id'=>'1'])['modules']['customer_service'] && $calls === 2);
+$check(!$store->detail(['tenant_id'=>'1'])['modules']['customer_service'] && $calls === 3 && $lookups === 2);
 $check($switch($store, true)['detail']['platform_authorized']);
 // A legacy active tenant has no remembered choice until the next click.
 $legacyActive = json_decode($db->table('wl_channel_configs')->where('tenant_id',1)->value('customer_service'),true);
@@ -123,14 +132,51 @@ foreach ([10,11] as $id) {
     $check(json_decode($payload,true)['entitlements'] === ['contract']);
 }
 try { $switch($store, true); throw new RuntimeException('Revoked tenant reopened service'); }
-catch (\Illuminate\Validation\ValidationException $e) { $check($calls === 4); }
-$check($switch($platform,true)['detail']['platform_authorized'] && $calls === 5);
+catch (\Illuminate\Validation\ValidationException $e) { $check($calls === 5); }
+$check($switch($platform,true)['detail']['platform_authorized'] && $calls === 6);
 foreach ([10,11] as $id) {
     $theme = json_decode($db->table('wl_site_config_themes')->where('site_id',$id)->orderByDesc('config_version')->value('payload'),true);
     $check($theme['config']['channels']['support'] === ['provider'=>'6mm','publicWidgetId'=>'private-binding']);
 }
+$binding = static fn () => json_decode($db->table('wl_channel_configs')->where('tenant_id',1)->value('customer_service'), true);
+$deleted = ['merchantId'=>'6mm_wl_1','tenantId'=>123,'status'=>'deleted','serviceAvailable'=>false,'deletedAt'=>'2026-11-25T14:10:27Z'];
+foreach ([[200,['tenantId'=>456]], [200,['merchantId'=>'other']], [200,['status'=>'not_found','tenantId'=>null]],
+    [404,[]], [200,['status'=>'deleting']], [200,['serviceAvailable'=>true]]] as [$lookupHttp,$override]) {
+    $workspace = array_replace($deleted,$override);
+    try { $switch($platform,false); throw new RuntimeException('Unverified deletion accepted'); }
+    catch (\Illuminate\Validation\ValidationException $e) {
+        $check($calls === 6 && $binding()['tenant_id']==='123' && $pref() && $store->detail(['tenant_id'=>'1'])['modules']['customer_service']);
+    }
+    // Independent fixtures: discard only the preceding simulated operation.
+    $record=$binding(); unset($record['operation']);
+    $db->table('wl_channel_configs')->where('tenant_id',1)->update(['customer_service'=>json_encode($record)]);
+}
+$workspace=$deleted; $lookupHttp=200;
+$db->statement("CREATE TRIGGER deny_theme BEFORE INSERT ON wl_site_config_themes BEGIN SELECT RAISE(ABORT,'fixture publication failure'); END");
+try { $switch($platform,false); throw new RuntimeException('Publication failure ignored'); }
+catch (\Illuminate\Database\QueryException $e) {
+    $check($binding()['operation']['status']==='confirmed' && $binding()['appKey']==='private-binding' && $binding()['platform_authorized']);
+}
+$db->statement('DROP TRIGGER deny_theme');
+$confirmed=$binding(); $lookupsBeforeRetry=$lookups;
+$db->table('wl_channel_configs')->where('tenant_id',1)->update(['customer_service'=>json_encode(array_replace($confirmed,['tenant_id'=>'456','appKey'=>'replacement']))]);
+try { $switch($platform,false); throw new RuntimeException('Cleared a replacement workspace'); }
+catch (\Illuminate\Validation\ValidationException $e) { $check($binding()['appKey']==='replacement' && $binding()['tenant_id']==='456'); }
+$db->table('wl_channel_configs')->where('tenant_id',1)->update(['customer_service'=>json_encode($confirmed)]);
+$switch($platform,false);
+$check($lookups===$lookupsBeforeRetry);
+$check($calls===6 && !$binding()['platform_authorized'] && $pref() && !isset($binding()['tenant_id']) && !isset($binding()['appKey']));
+$check($binding()['merchant_id']==='6mm_wl_1' && $binding()['remote_status']==='deleted');
+foreach ([10,11] as $id) {
+    $theme=json_decode($db->table('wl_site_config_themes')->where('site_id',$id)->orderByDesc('config_version')->value('payload'),true);
+    $check($theme['config']['channels']['support'] === ['provider'=>null,'publicWidgetId'=>null]);
+}
+$switch($platform,true);
+$check($calls===7 && $binding()['status']==='bound');
+$switch($store,false);
+$check($calls===7 && $binding()['platform_authorized'] && !$pref() && !isset($binding()['appKey']) && !isset($binding()['tenant_id']));
 $switch($platform,false);
 $db->table('wl_sites')->insert(['site_id'=>12,'tenant_id'=>1]);
 try { $switch($platform, true); throw new RuntimeException('Unpublished secondary accepted'); }
-catch (\Illuminate\Validation\ValidationException $e) { $check($calls === 6 && !$platform->detail(['tenant_id'=>'1'])['platform_authorized']); }
+catch (\Illuminate\Validation\ValidationException $e) { $check($calls === 7 && !$platform->detail(['tenant_id'=>'1'])['platform_authorized']); }
 echo "Tenant customer service: {$checks} checks passed\n";

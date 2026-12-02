@@ -105,6 +105,9 @@ final class CustomerLifecycleService
                 }
                 if (($old['requested_enabled'] ?? $old['enabled']) !== $requested) $this->reject('上次客服操作待核验，请先完成原操作，不能反向切换');
                 $enabled = $old['enabled']; // Retry the recorded remote action, including pre-upgrade operations.
+                if (!$enabled && isset($old['payload']) && !$this->bindingMatches($config, $old['payload'])) {
+                    $this->reject('本地客服绑定已变化，不能重试旧的关闭操作');
+                }
                 if ($old['status'] === 'confirmed') return ['op' => $old, 'confirmed' => true];
                 if (\Carbon\CarbonImmutable::now()->timestamp < ($old['retry_after'] ?? 0)) $this->reject('客服操作处理中或重试冷却中，请稍后核验');
                 if ($old['attempts'] >= self::MAX_ATTEMPTS) $this->reject('客服操作已达重试上限，请联系管理员核验，勿反向切换');
@@ -119,7 +122,7 @@ final class CustomerLifecycleService
                     ? ($old['white_label_enabled'] ?? ($old['enabled'] || ($actor === 'platform' && $current))) : $preference];
             // No remote call for a grant/revoke that keeps service off. If a legacy
             // binding may still be active remotely, confirm suspension before success.
-            if (!$unresolved && !$current && !$enabled && (($config['remote_status'] ?? '') === 'suspended'
+            if (!$unresolved && !$current && !$enabled && (($requested && ($config['remote_status'] ?? '') === 'suspended')
                 || (($config['remote_status'] ?? '') !== 'active' && ($config['status'] ?? '') !== 'bound'))) {
                 $config['operation'] = $op + ['status'=>'confirmed', 'attempts'=>0];
                 $this->persist($id, $row, $config, $operatorId);
@@ -161,17 +164,25 @@ final class CustomerLifecycleService
         $op = $prepared['op'];
         $enabled = $op['enabled'];
         if (!$prepared['confirmed']) {
-            $status = 'pending'; $message = '客服结果待核验，请稍后重试原操作'; $binding = null;
+            $status = 'pending'; $message = '客服结果待核验，请稍后重试原操作'; $binding = null; $deleted = false;
             $retryAfter = min(60, 2 ** $op['attempts']);
             try {
-                $response = $this->host->http->asJson()->acceptJson()->withHeaders(['X-Exchange-Api-Key' => trim($this->host->apiKey)])
-                    ->timeout(25)->withOptions(['connect_timeout' => 5, 'allow_redirects' => false])
-                    ->post(CustomerService::ENDPOINT.($enabled ? '' : '/close'),
-                        $enabled ? $op['payload'] + ['adminPassword' => '12345678'] : $op['payload']);
+                [$response, $lookup] = $this->remoteResponse($id, $op);
                 $body = json_decode($response->body(), true, 512, JSON_BIGINT_AS_STRING);
                 $data = $body['data'] ?? null;
                 if ($response->status() === 200 && ($body['code'] ?? null) === 0 && is_array($data)) {
-                    if ($enabled && is_bool($data['created'] ?? null) && $this->validTenantId($data['tenantId'] ?? null)
+                    if ($lookup) {
+                        if (($data['status'] ?? '') === 'not_found') {
+                            $status = 'failed'; $message = '未找到可核验的工作区删除记录，请核验绑定';
+                        } elseif (!$this->matchesIdentity($data, $op['payload'])) {
+                            $status = 'failed'; $message = '客服工作区身份不匹配，请核验绑定';
+                        } elseif (($data['status'] ?? '') === 'deleting') {
+                            $message = '客服租户正在删除，请稍后核验';
+                        } elseif (($data['status'] ?? '') === 'deleted' && ($data['serviceAvailable'] ?? null) === false
+                            && is_string($data['deletedAt'] ?? null) && trim($data['deletedAt']) !== '') {
+                            $status = 'confirmed'; $deleted = true;
+                        }
+                    } elseif ($enabled && is_bool($data['created'] ?? null) && $this->validTenantId($data['tenantId'] ?? null)
                         && is_string($data['appKey'] ?? null) && trim($data['appKey']) !== '' && strlen($data['appKey']) <= 4096) {
                         $status = 'confirmed';
                         $binding = ['status' => 'bound', 'tenant_id' => (string) $data['tenantId'],
@@ -201,19 +212,55 @@ final class CustomerLifecycleService
             } catch (Throwable $e) {
                 // Requests include credentials. Do not log exceptions or raw responses.
             }
-            $this->host->db->transaction(function () use ($id, $op, $operatorId, $status, $message, $binding, $retryAfter): void {
+            $this->host->db->transaction(function () use ($id, $op, $operatorId, $status, $message, $binding, $retryAfter, $deleted): void {
                 [, $row, $config] = $this->locked($id);
                 if (($config['operation']['attempt_id'] ?? '') !== $op['attempt_id']) $this->reject('客服操作状态已变化，请重新打开核验');
                 $config = array_replace($config, $binding ?? []);
                 $config['operation']['status'] = $status;
                 $config['operation']['message'] = $status === 'confirmed' ? '远程已确认，等待本地发布' : $message;
                 $config['operation']['retry_after'] = \Carbon\CarbonImmutable::now()->timestamp + $retryAfter;
-                if ($status === 'confirmed') $config['remote_status'] = $op['enabled'] ? 'active' : 'suspended';
+                if ($deleted) $config['operation']['workspace_deleted'] = true;
+                elseif ($status === 'confirmed') $config['remote_status'] = $op['enabled'] ? 'active' : 'suspended';
                 $this->persist($id, $row, $config, $operatorId);
             }, 3);
             if ($status !== 'confirmed') $this->reject($message);
         }
         return $publish($op['id'], $enabled);
+    }
+
+    private function matchesIdentity(array $remote, array $payload): bool
+    {
+        return ($remote['merchantId'] ?? null) === $payload['merchantId'] && $this->validTenantId($remote['tenantId'] ?? null)
+            && (string)$remote['tenantId'] === (string)$payload['tenantId'];
+    }
+
+    /** A lookup is never a close receipt. Only matching live workspaces proceed to the guarded POST. */
+    private function remoteResponse(string $id, array $op): array
+    {
+        $request = fn () => $this->host->http->asJson()->acceptJson()->withHeaders(['X-Api-Key'=>trim($this->host->apiKey)])
+            ->timeout(20)->withOptions(['connect_timeout'=>5, 'allow_redirects'=>false]);
+        $payload = $op['payload'];
+        if ($op['enabled']) return [$request()->post(CustomerService::ENDPOINT, $payload + ['adminPassword'=>'12345678']), false];
+        $response = $request()->get(CustomerService::ENDPOINT.'/'.rawurlencode($payload['merchantId']));
+        $body = json_decode($response->body(), true, 512, JSON_BIGINT_AS_STRING);
+        $data = $body['data'] ?? null;
+        if ($response->status() !== 200 || ($body['code'] ?? null) !== 0 || !is_array($data)
+            || !$this->matchesIdentity($data, $payload) || !in_array($data['status'] ?? null, ['active','expired','closed','frozen','cancelled'], true)) {
+            return [$response, true];
+        }
+        // Recheck the claim after the network read; never hold DB locks over HTTP.
+        $this->host->db->transaction(function () use ($id, $op, $payload): void {
+            [, , $config] = $this->locked($id);
+            if (($config['operation']['attempt_id'] ?? '') !== $op['attempt_id'] || !$this->bindingMatches($config, $payload)) {
+                $this->reject('客服关闭操作或绑定已变化');
+            }
+        });
+        return [$request()->post(CustomerService::ENDPOINT.'/close', $payload), false];
+    }
+
+    private function bindingMatches(array $config, array $payload): bool
+    {
+        return $this->matchesIdentity(['tenantId'=>$config['tenant_id'] ?? null, 'merchantId'=>$config['merchant_id'] ?? null], $payload);
     }
 
     /** Called in the same transaction as local module/snapshot publication. */
@@ -224,6 +271,14 @@ final class CustomerLifecycleService
             $this->reject('客服操作尚未确认，不能发布');
         }
         $op = $config['operation'];
+        if (!$op['enabled'] && isset($op['payload']) && !$this->bindingMatches($config, $op['payload'])) {
+            $this->reject('本地客服绑定已变化，不能发布旧的关闭操作');
+        }
+        if ($op['workspace_deleted'] ?? false) {
+            unset($config['tenant_id'], $config['appKey'], $config['app_key_encrypted'], $config['created']);
+            $config['status'] = 'unconfigured';
+            $config['remote_status'] = 'deleted';
+        }
         $isGrant = ($op['actor_type'] ?? $this->host->actorType) === 'platform';
         $choice = $op['white_label_enabled'] ?? ($op['enabled'] || ($isGrant && $previouslyEnabled));
         $changed = ($config['white_label_enabled'] ?? null) !== $choice;

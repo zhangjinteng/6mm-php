@@ -13,7 +13,7 @@ final class CustomerService
 {
     public const PROVIDER = '6mm';
     public const MODULE = 'customer_service';
-    public const ENDPOINT = 'https://widget.chatvow.com/api/v1/integrations/exchange/tenants';
+    public const ENDPOINT = 'https://widget.chatvow.com/api/v1/integrations/tenants';
     public function __construct(private CustomerServiceContext $host) {}
 
     private const ACTION = 'businessConfig:channel:provision';
@@ -149,7 +149,7 @@ final class CustomerService
         $message = '开户结果待确认，请使用原资料和原密码重试；系统将核验同一商户，不会更换商户 ID';
         $binding = null;
         try {
-            $response = $this->host->http->asJson()->acceptJson()->withHeaders(['X-Exchange-Api-Key' => trim($this->host->apiKey)])
+            $response = $this->host->http->asJson()->acceptJson()->withHeaders(['X-Api-Key' => trim($this->host->apiKey)])
                 ->timeout(25)->withOptions(['connect_timeout' => 5, 'allow_redirects' => false])->post(self::ENDPOINT,
                     $prepared['payload'] + ['adminPassword' => $input['admin_password']]);
             if ($response->status() === 200) {
