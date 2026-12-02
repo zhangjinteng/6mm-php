@@ -116,9 +116,12 @@ $brandInput = static function (array $extra = []) use ($store): array {
         'expected_revision' => $site['revision'], 'expected_brand_revision' => $site['brand_revision'],
         'domains' => $site['domains'], 'template_id' => $site['template_id'], 'logo_url' => $site['logo_url'], 'favicon_url' => $site['favicon_url']], $extra);
 };
-$brand = $brandInput(['template_id' => 'template-2', 'logo_url' => 'https://cdn.example/logo.png', 'favicon_url' => 'https://cdn.example/icon.webp']);
+$brand = $brandInput(['template_id' => 'template-2', 'logo_text' => '  Example  ', 'logo_url' => 'https://cdn.example/logo.png', 'favicon_url' => 'https://cdn.example/icon.webp']);
 $savedBrand = $store->save($brand, 7, $audit, 'white_label');
 $check($savedBrand['changed'] && $savedBrand['brand_revision'] !== $brand['expected_brand_revision']);
+$publishedBrand = fn () => json_decode($db->table('wl_site_config_themes')->where('site_id',10)->orderByDesc('config_version')->value('payload'), true)['config']['brand'];
+$check($publishedBrand()['logoText'] === 'Example');
+$check($db->table('wl_site_domains')->where('site_id', 10)->where('logo_text','Example')->count() === 2);
 $check($db->table('wl_site_domains')->where('site_id', 10)->where('template_id', 'template-2')->count() === 2);
 $check($store->detail(['tenant_id' => '1'])['sites'][0]['logo_url'] === 'https://cdn.example/logo.png');
 $check($db->table('wl_site_domains')->where('site_id', 20)->value('template_id') === null);
@@ -141,6 +144,9 @@ $store->save($brandInput(['template_id'=>'template-2']), 7, $audit);
 $oldClient = $brandInput(['domains' => [['domain' => 'replacement.example', 'is_primary' => true]]]);
 foreach (['expected_brand_revision', ...\SixMm\Shared\TenantBrand\SiteBrandAssets::FIELDS] as $key) unset($oldClient[$key]);
 $store->save($oldClient, 7, $audit);
+$check($publishedBrand()['logoText'] === 'Example');
+$store->save($brandInput(['logo_text'=>'   ']), 7, $audit);
+$check(!array_key_exists('logoText', $publishedBrand()) && $publishedBrand()['logoUrl'] === 'https://cdn.example/logo.png');
 $check($db->table('wl_site_domains')->where('site_id', 10)->value('logo_url') === 'https://cdn.example/logo.png');
 $check($db->table('wl_site_domains')->where('site_id', 10)->value('template_id') === 'template-2');
 try { $store->save($brandInput(['logo_url' => null]), 7, static fn () => throw new RuntimeException('brand audit failure')); }
