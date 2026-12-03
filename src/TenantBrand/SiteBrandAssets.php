@@ -19,22 +19,44 @@ final class SiteBrandAssets
 
     public function __construct(private ConnectionInterface $db, private ?string $schema = null) {}
 
-    private function domains(string $siteId)
+    private function siteTable(string $siteId, string $table)
     {
         $prefix = $this->schema ?? ($this->db->getDriverName() === 'pgsql' ? 'control_plane' : '');
-        return $this->db->table(($prefix ? $prefix.'.' : '').'wl_site_domains')->where('site_id', $siteId);
+        return $this->db->table(($prefix ? $prefix.'.' : '').$table)->where('site_id', $siteId);
     }
 
-    public function read(string $siteId): array
+    public function read(string $siteId, bool $preferPublished = false): array
     {
-        $rows = $this->domains($siteId)->orderByDesc('is_primary')->orderBy('domain')->get();
-        $row = $rows->first();
+        $source = fn() => $this->siteTable($siteId, 'wl_site_domains')->orderByDesc('is_primary')->orderBy('domain')->first();
+        $row = $preferPublished ? null : $source();
+        if ($row === null) {
+            $snapshot = $this->siteTable($siteId, 'wl_site_config_themes')->orderByDesc('config_version')->first();
+            $row = $snapshot ? self::themeBrand(self::decodeTheme($snapshot, $siteId)) : ($preferPublished ? $source() : null);
+        }
         return array_combine(self::FIELDS, array_map(static fn ($key) => $row->{$key} ?? null, self::FIELDS));
     }
 
     public static function revision(array $values): string
     {
         return hash('sha256', json_encode(array_intersect_key($values, array_flip(self::FIELDS)), JSON_THROW_ON_ERROR));
+    }
+
+    public static function decodeTheme(object $row, string $siteId): object
+    {
+        $theme = json_decode($row->payload, false, 512, JSON_THROW_ON_ERROR);
+        if ((int)$row->schema_version !== 1 || !hash_equals($row->payload_sha256, hash('sha256', $row->payload))
+            || ($theme->siteId ?? null) !== $siteId) throw new DomainConfigException('站点主题快照校验失败');
+        return $theme;
+    }
+
+    public static function themeBrand(object $theme): object
+    {
+        $config = $theme->config;
+        $default = self::appearance($config->templateId ?? null, null)['colorPrimary'];
+        $color = $config->appearance->colorPrimary ?? null;
+        return (object)['template_id'=>$config->templateId ?? null, 'logo_url'=>$config->brand->logoUrl ?? null,
+            'favicon_url'=>$config->brand->faviconUrl ?? null, 'logo_text'=>$config->brand->logoText ?? null,
+            'color_primary'=>$color === $default ? null : $color];
     }
 
     public static function rules(): array
@@ -87,8 +109,9 @@ final class SiteBrandAssets
     {
         if (!$this->db->transactionLevel()) throw new \LogicException('Brand changes require a transaction');
         // A pre-migration domain-only client can keep editing domains when it has no branding yet.
+        $domains = $this->siteTable($siteId, 'wl_site_domains');
         if (array_filter($values, static fn ($v) => $v !== null) || $values !== $before) {
-            $this->domains($siteId)->update($values);
+            $domains->update($values);
         }
         if ($this->db->getDriverName() !== 'pgsql') return;
         $media = new MediaRegistry();

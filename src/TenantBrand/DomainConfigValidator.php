@@ -6,12 +6,12 @@ namespace SixMm\Shared\TenantBrand;
 
 final class DomainConfigValidator
 {
-    public static function normalize(mixed $domains): array
+    public static function normalize(mixed $domains, bool $allowEmpty = false): array
     {
         if (!is_array($domains) || count($domains) > 20 || !array_is_list($domains)) {
             throw new DomainConfigException('访问域名最多 20 个');
         }
-        if ($domains === []) throw new DomainConfigException('请保留至少一个站点域名');
+        if ($domains === [] && !$allowEmpty) throw new DomainConfigException('请保留至少一个站点域名');
         $result = [];
         foreach ($domains as $row) {
             if (!is_array($row) || array_diff(array_keys($row), ['domain', 'is_primary']) !== []

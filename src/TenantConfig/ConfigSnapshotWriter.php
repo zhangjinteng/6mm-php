@@ -76,7 +76,7 @@ final class ConfigSnapshotWriter
         return $domain;
     }
 
-    private function domains(int $site): array
+    private function domains(int $site, bool $allowEmpty): array
     {
         $names = [];
         foreach ($this->siteRows('wl_site_domains', $site)->pluck('domain') as $raw) {
@@ -84,7 +84,8 @@ final class ConfigSnapshotWriter
             if (isset($names[$name])) $this->fail('站点域名重复');
             $names[$name] = true;
         }
-        if (!$names) $this->fail('请先配置至少一个站点域名');
+        if (!$names && !$allowEmpty) $this->fail('请先配置至少一个站点域名');
+        if (!$names) return [];
         foreach (['wl_site_domains','wl_site_config_domains'] as $table) {
             foreach ($this->rows($table)->where('site_id', '<>', $site)->pluck('domain') as $other) {
                 $other = $this->domain($other);
@@ -100,7 +101,8 @@ final class ConfigSnapshotWriter
     }
 
     /** Caller must acquire lock() BEFORE staging any changes in this transaction. */
-    public function append(int $tenant, int $site, int $expected, int $operator, string $actor, string $reason, ?EmailPublication $emailPublication = null): array
+    public function append(int $tenant, int $site, int $expected, int $operator, string $actor, string $reason, ?EmailPublication $emailPublication = null,
+        bool $lastUnbind = false, ?array $bindingBrand = null): array
     {
         $db = $this->rows('wl_sites')->getConnection();
         if (!$db->transactionLevel() || $operator < 1 || $site < 1 || $tenant < 1 || !trim($reason)
@@ -113,7 +115,18 @@ final class ConfigSnapshotWriter
             || !in_array($siteRow->status, ['enabled','disabled'], true)) $this->fail('站点归属或状态无效');
         $status = $tenantRow->status === 'enabled' && $siteRow->status === 'enabled' ? 'enabled' : 'disabled';
         $availability = $old && $old->status !== $status;
-        $domains = $this->domains($site);
+        $domains = $this->domains($site, $old !== null && ($old->domains === [] || ($lastUnbind && count($old->domains) === 1)));
+        if ($lastUnbind || ($bindingBrand !== null && $old && $old->domains === [] && $domains !== [] && !$emailPublication)) {
+            if (!$old || $emailPublication || ($lastUnbind && (count($old->domains) !== 1 || $domains !== []))) {
+                $this->fail('域名变更与已发布快照不一致');
+            }
+            // Binding transitions must not publish drafts, initialize defaults or drop fields from newer producers.
+            $next = clone $old;
+            $next->domains = $domains;
+            $version = $this->allocatePublication($previous, $actor, $reason);
+            return $this->storeSnapshot($tenant, $site, $previous, $version, $operator, $actor, $reason,
+                $this->emailReferences()->schemaVersion($old), $this->json($next), $domains, true, $bindingBrand);
+        }
         $modules = $this->siteRows('wl_site_modules', $site)->where('enabled', true)->distinct()->orderBy('module_code')->pluck('module_code')->all();
         sort($modules, SORT_STRING);
         $entitlement = (int) $siteRow->entitlement_version;
@@ -211,10 +224,7 @@ final class ConfigSnapshotWriter
             $theme = (new ThemeSnapshotWriter($this->table))->sync($tenant, $site, $operator, $actor, $reason, $previous);
             return ['changed'=>$repair || $theme['changed'],'publication_version'=>(string)$global,'config_version'=>(string)$previous,'snapshot_version'=>(string)$previous];
         }
-        $version = $db->getDriverName() === 'sqlite' ? $global+1 :
-            (int)$db->selectOne("SELECT nextval('control_plane.wl_snapshot_version_seq'::regclass) AS version")->version;
-        if ($version <= max($global,$previous)) $this->fail('发布版本序列异常');
-        $pub->insert(['publication_version'=>$version,'published_by'=>$actor,'publish_reason'=>$reason,'published_at'=>\Carbon\CarbonImmutable::now()]);
+        $version = $this->allocatePublication($previous, $actor, $reason, $global);
         $emailPublication?->persist($this->table, $version, $operator, $actor, $reason);
         $audit = ['site_id'=>$site,'snapshot_version'=>$version,'operator_id'=>$operator,'reason'=>$reason,
             'source_service'=>explode(':',$actor)[0],'request_id'=>(string)Str::uuid()];
@@ -226,10 +236,29 @@ final class ConfigSnapshotWriter
                 'payload_sha256'=>$ref['sha256'],'published_snapshot_version'=>$version]);
             $this->rows('wl_site_email_template_audits')->insert($audit+['template_version'=>1,'action'=>'create','before_templates'=>null,'after_templates'=>$raw]);
         }
+        return $this->storeSnapshot($tenant, $site, $previous, $version, $operator, $actor, $reason, $schemaVersion, $payload, $domains);
+    }
+
+    private function allocatePublication(int $previous, string $actor, string $reason, ?int $global = null): int
+    {
+        $pub = $this->rows('wl_site_config_publications');
+        $global ??= (int)$pub->max('publication_version');
+        $db = $pub->getConnection();
+        $version = $db->getDriverName() === 'sqlite' ? $global+1 :
+            (int)$db->selectOne("SELECT nextval('control_plane.wl_snapshot_version_seq'::regclass) AS version")->version;
+        if ($version <= max($global,$previous)) $this->fail('发布版本序列异常');
+        $pub->insert(['publication_version'=>$version,'published_by'=>$actor,'publish_reason'=>$reason,'published_at'=>\Carbon\CarbonImmutable::now()]);
+        return $version;
+    }
+
+    private function storeSnapshot(int $tenant, int $site, int $previous, int $version, int $operator, string $actor,
+        string $reason, int $schemaVersion, string $payload, array $domains, bool $bindingsOnly = false, ?array $brand = null): array
+    {
+        if (strlen($payload) > 1048576) $this->fail('站点配置超过容量限制');
         $this->rows('wl_site_config_snapshots')->insert(['site_id'=>$site,'config_version'=>$version,'schema_version'=>$schemaVersion,'payload'=>$payload,
             'payload_sha256'=>hash('sha256',$payload),'previous_config_version'=>$previous ?: null,'rollback_of_config_version'=>null]);
         $this->replaceDomains($site,$domains);
-        (new ThemeSnapshotWriter($this->table))->sync($tenant, $site, $operator, $actor, $reason, $version);
+        (new ThemeSnapshotWriter($this->table))->sync($tenant, $site, $operator, $actor, $reason, $version, $bindingsOnly, $brand);
         return ['changed'=>true,'publication_version'=>(string)$version,'config_version'=>(string)$version,'snapshot_version'=>(string)$version];
     }
 

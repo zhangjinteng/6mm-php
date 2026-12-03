@@ -6,6 +6,7 @@ namespace SixMm\Shared\TenantConfig;
 
 use Closure;
 use Illuminate\Container\Container;
+use SixMm\Shared\TenantBrand\SiteBrandAssets;
 use SixMm\Shared\TenantChannels\ChannelConfigValidator;
 use SixMm\Shared\TenantCompliance\ComplianceConfigStore;
 use SixMm\Shared\TenantCustomerService\CustomerService;
@@ -38,7 +39,8 @@ final class ThemeSnapshotWriter
     private function nullable(mixed $value): ?string { return $value === null || trim((string)$value) === '' ? null : trim((string)$value); }
 
     /** The caller must authorize this tenant and acquire its source locks before changing configuration. */
-    public function sync(int $tenant, ?int $site, int $operator, string $actor, string $reason, ?int $publicationVersion = null): array
+    public function sync(int $tenant, ?int $site, int $operator, string $actor, string $reason, ?int $publicationVersion = null,
+        bool $bindingsOnly = false, ?array $brandValues = null): array
     {
         $db = $this->rows('wl_tenants')->getConnection();
         if ($db->transactionLevel() < 1 || $tenant < 1 || $operator < 1 || !trim($actor) || mb_strlen($actor) > 128 || !trim($reason)) {
@@ -49,14 +51,36 @@ final class ThemeSnapshotWriter
             ->when($site !== null, fn ($q) => $q->where('site_id', $site))->orderBy('site_id')->lockForUpdate()->first();
         if (!$owner || !$siteRow) throw new \RuntimeException('白标站点不存在或不属于该白标');
         $site = (int)$siteRow->site_id;
-        $payload = json_encode($this->payload($owner, $siteRow), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
+        $latest = $this->siteRows('wl_site_config_themes', $site)->orderByDesc('config_version')->first();
+        $old = $latest ? SiteBrandAssets::decodeTheme($latest, (string)$site) : null;
+        $domains = $this->siteRows('wl_site_domains', $site)->orderByDesc('is_primary')->orderBy('domain')->get();
+        if ($bindingsOnly && $old) {
+            $data = $old;
+            $data->bindings = $domains->map(fn ($d)=>['domain'=>$d->domain,'isPrimary'=>(bool)$d->is_primary])->all();
+            // A verification token belongs to the verified hostname, not its replacement.
+            if ($domains->isNotEmpty() && isset($data->config->seo)) {
+                $primary = $domains->first(fn ($d)=>(bool)$d->is_primary)?->domain;
+                $seo = $this->siteRows('wl_site_seo_configs', $site)->first();
+                $data->config->seo->googleSiteVerification = $primary && $seo?->verification_domain === $primary
+                    ? $this->nullable($seo->google_verification_token) : null;
+            }
+        } elseif ($old && $brandValues !== null && $domains->isEmpty()) {
+            $data = $old;
+            $data->config->templateId = $brandValues['template_id'];
+            $data->config->brand->logoUrl = $brandValues['logo_url'];
+            $data->config->brand->faviconUrl = $brandValues['favicon_url'];
+            if ($brandValues['logo_text'] === null) unset($data->config->brand->logoText);
+            else $data->config->brand->logoText = $brandValues['logo_text'];
+            $data->config->appearance->colorPrimary = SiteBrandAssets::appearance(
+                $brandValues['template_id'], $brandValues['color_primary'])['colorPrimary'];
+        } else {
+            $brand = $domains->first() ?? ($brandValues !== null ? (object)$brandValues : ($old ? SiteBrandAssets::themeBrand($old) : null));
+            $data = $this->payload($owner, $siteRow, $domains, $brand);
+        }
+        $payload = json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
         if (strlen($payload) > 1048576) throw new \RuntimeException('站点主题配置超过容量限制');
         $hash = hash('sha256', $payload);
-        $latest = $this->siteRows('wl_site_config_themes', $site)->orderByDesc('config_version')->first();
         if ($latest) {
-            $old = json_decode($latest->payload, false, 512, JSON_THROW_ON_ERROR);
-            if ((int)$latest->schema_version !== 1 || !hash_equals($latest->payload_sha256, hash('sha256', $latest->payload))
-                || ($old->siteId ?? null) !== (string)$site) throw new \RuntimeException('站点主题快照校验失败');
             if ($latest->payload === $payload) {
                 $this->replicate($site);
                 return ['changed' => false, 'site_id' => (string)$site, 'config_version' => (string)$latest->config_version];
@@ -77,11 +101,9 @@ final class ThemeSnapshotWriter
         return ['changed' => true, 'site_id' => (string)$site, 'config_version' => (string)$version];
     }
 
-    private function payload(object $tenant, object $site): array
+    private function payload(object $tenant, object $site, \Illuminate\Support\Collection $domains, ?object $brand): array
     {
         $id = (int)$site->site_id;
-        $domains = $this->siteRows('wl_site_domains', $id)->orderByDesc('is_primary')->orderBy('domain')->get();
-        $brand = $domains->first();
         $modules = $this->siteRows('wl_site_modules', $id)->get()->keyBy('module_code');
         $flag = static fn (string $code, string $type): bool => isset($modules[$code])
             && $modules[$code]->module_type === $type && (bool)$modules[$code]->enabled;
@@ -94,7 +116,7 @@ final class ThemeSnapshotWriter
         ksort($copies, SORT_STRING);
         foreach ($copies as $locale=>$copy) $home[$locale] = ['title'=>(string)($copy['title'] ?? ''), 'description'=>(string)($copy['description'] ?? '')];
         $primary = $domains->first(fn ($row) => (bool)$row->is_primary)?->domain;
-        $verification = $seo && $seo->verification_domain === $primary ? $this->nullable($seo->google_verification_token) : null;
+        $verification = $primary !== null && $seo && $seo->verification_domain === $primary ? $this->nullable($seo->google_verification_token) : null;
         $channel = $this->rows('wl_channel_configs')->where('tenant_id', $tenant->tenant_id)->first();
         $customer = $this->object($channel?->customer_service ?? null);
         $connected = $flag(CustomerService::MODULE, 'business')

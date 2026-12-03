@@ -142,9 +142,9 @@ final class DomainBindings
             ->update(['upstream_details'=>json_encode(['ownershipVerified'=>true]),'updated_at'=>$this->now()]);
     }
 
-    public function remove(int $tenant,int $site,int $operator,string $domain,callable $publish): void
+    public function remove(int $tenant,int $site,int $operator,string $domain,callable $publish,bool $requirePublished = false): void
     {
-        $this->db->transaction(function() use ($tenant,$site,$operator,$domain,$publish) {
+        $this->db->transaction(function() use ($tenant,$site,$operator,$domain,$publish,$requirePublished) {
             $this->publicationLock();
             $this->site($tenant,$site);
             $b = $this->scoped($tenant,$site)->where('domain',DomainDns::normalize($domain))->lockForUpdate()->first();
@@ -152,6 +152,7 @@ final class DomainBindings
             if (!$b->cloudfront_tenant_id && $b->status !== 'waiting_for_dns') $this->fail('正在确认创建结果，请稍后再解绑');
             $b->actor_type=$this->actor; $b->operator_id=$operator;
             if ($this->table('wl_site_domains')->where('site_id',$site)->where('domain',$b->domain)->exists()) $publish($b,false);
+            elseif ($requirePublished) $this->fail('域名不在本站已发布集合中，请刷新后重新确认');
             $this->rows()->where('binding_id',$b->binding_id)->update(['status'=>$b->cloudfront_tenant_id?'deleting':'deleted',
                 'actor_type'=>$this->actor,'operator_id'=>$operator,
                 'next_check_at'=>$b->cloudfront_tenant_id?($b->lease_id ? $b->next_check_at : $this->now()):null,
@@ -172,7 +173,7 @@ final class DomainBindings
         $this->publicationLock();
         $site=(int)$input['site_id']; $this->site((int)$input['tenant_id'],$site);
         $current=$this->table('wl_site_domains')->where('site_id',$site)->pluck('domain')->all();
-        $wanted=array_column(DomainConfigValidator::normalize($input['domains']),'domain');
+        $wanted=array_column(DomainConfigValidator::normalize($input['domains'], $current === []),'domain');
         if (array_diff($wanted,$current)) $this->fail('请在域名接入中验证新域名');
         $removed=array_diff($current,$wanted);
         if ($removed && $this->live()->where('site_id',$site)->whereIn('domain',$removed)->exists()) $this->fail('请使用解绑操作移除该域名');
