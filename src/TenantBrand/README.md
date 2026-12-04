@@ -27,7 +27,7 @@ Verification: `php tests/tenant_brand.php`, host `TenantBrandDomainTest` /
 
 Deploy the host migration `2026_11_10_000010_add_brand_assets_to_wl_site_domains.php`
 before saving brand assets. It adds three nullable columns: `template_id`
-(`template-1` / `template-2`), `logo_url`, `favicon_url`. Null template values keep
+(`template-1` / `template-2` / `6mm`), `logo_url`, `favicon_url`. The `6mm` template defaults to `#0ACCAA`. Null template values keep
 legacy sites unchanged. Each site shares one identity across its primary and backup
 domains; domain replacement/addition copies the site's existing identity. Domain-only
 clients never clear identity fields they omit.

@@ -140,7 +140,7 @@ final class ThemeSnapshotWriter
                 'source'=>['kind'=>'url','url'=>$url]];
         }
         $template = $this->nullable($brand?->template_id ?? null);
-        if ($template !== null && !in_array($template, ['template-1','template-2'], true)) throw new \RuntimeException('不支持的站点模板');
+        if ($template !== null && !in_array($template, array_keys(SiteBrandAssets::TEMPLATE_COLORS), true)) throw new \RuntimeException('不支持的站点模板');
         if (!in_array($tenant->status, ['enabled','disabled'], true) || !in_array($site->status, ['enabled','disabled'], true)) throw new \RuntimeException('站点状态无效');
         return ['siteId'=>(string)$id,'name'=>$site->site_name,
             'bindings'=>$domains->map(fn ($d)=>['domain'=>$d->domain,'isPrimary'=>(bool)$d->is_primary])->all(),
