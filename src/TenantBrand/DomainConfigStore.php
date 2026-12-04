@@ -13,7 +13,7 @@ use SixMm\Shared\Media\MediaRegistry;
 final class DomainConfigStore
 {
     public function __construct(private ConnectionInterface $db, private bool $enabledSitesOnly = false, private ?string $schema = null,
-        private ?\SixMm\Shared\TenantConfig\SiteEmailPublisher $email = null)
+        private ?\SixMm\Shared\TenantConfig\SiteEmailPublisher $email = null, private ?BrandTemplateSelection $templateSelection = null)
     {
         if ($schema !== null && !preg_match('/^[a-z_][a-z0-9_]*$/D', $schema)) throw new \InvalidArgumentException('Invalid domain schema');
     }
@@ -106,7 +106,7 @@ final class DomainConfigStore
                         'config_version' => (string)$this->writer()->latest((int)$site->tenant_id, (int)$site->site_id)[0],
                         'domains' => $domains, 'revision' => $this->revision($domains), 'updated_at' => $site->updated_at ?? null,
                         'brand_revision' => SiteBrandAssets::revision($brand)] + $brand;
-                })->all()];
+                })->all()] + ($this->templateSelection === null ? [] : ['selectable_template_ids' => $this->templateSelection->ids]);
         });
     }
 
@@ -127,7 +127,7 @@ final class DomainConfigStore
                 $this->reject('移除最后一个域名需要单独确认解绑');
             }
             $beforeBrand = $this->assets()->read((string)$site->site_id, $lastUnbind);
-            $desiredBrand = SiteBrandAssets::desired($input, $beforeBrand);
+            $desiredBrand = SiteBrandAssets::desired($input, $beforeBrand, $this->templateSelection);
             if (!hash_equals($this->revision($current), $input['expected_revision'])) $this->reject('域名已被其他操作员修改，请重新加载后再保存');
             foreach ($desired as $row) {
                 if ($this->table('wl_site_domains')->where('domain', $row['domain'])->where('site_id', '<>', $site->site_id)->exists()) {

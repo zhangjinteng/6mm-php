@@ -11,11 +11,12 @@ use SixMm\Shared\Media\MediaRegistry;
 final class SiteBrandAssets
 {
     public const FIELDS = ['template_id', 'logo_url', 'favicon_url', 'color_primary', 'logo_text'];
+    public const DEFAULT_TEMPLATE_ID = 'template-1';
     public const TEMPLATE_COLORS = ['template-1' => '#FFB13F', 'template-2' => '#B7F214', '6mm' => '#0ACCAA'];
 
     public static function appearance(?string $template, ?string $color): array
     {
-        return ['schemaVersion' => 1, 'colorPrimary' => $color ?? self::TEMPLATE_COLORS[$template] ?? self::TEMPLATE_COLORS['template-1']];
+        return ['schemaVersion' => 1, 'colorPrimary' => $color ?? self::TEMPLATE_COLORS[$template] ?? self::TEMPLATE_COLORS[self::DEFAULT_TEMPLATE_ID]];
     }
 
     public function __construct(private ConnectionInterface $db, private ?string $schema = null) {}
@@ -70,7 +71,7 @@ final class SiteBrandAssets
             'favicon_url' => ['sometimes', 'nullable', 'string', 'max:2048', 'url', 'regex:~^https://[^/@?#\\s]+(?:[/?#][^\\s]*)?$~iD']];
     }
 
-    public static function desired(array $input, array $before): array
+    public static function desired(array $input, array $before, ?BrandTemplateSelection $templateSelection = null): array
     {
         $changes = array_intersect_key($input, array_flip(self::FIELDS));
         if ($changes === []) return $before; // Old domain-only clients must preserve branding.
@@ -95,6 +96,7 @@ final class SiteBrandAssets
         if ($values['template_id'] !== null && !in_array($values['template_id'], array_keys(self::TEMPLATE_COLORS), true)) {
             throw new DomainConfigException('不支持的站点模板');
         }
+        $templateSelection?->assertChangeAllowed($before['template_id'], $values['template_id']);
         foreach (['logo_url', 'favicon_url'] as $key) {
             $url = $values[$key];
             if ($url !== null && (!is_string($url) || strlen($url) > 2048 || !filter_var($url, FILTER_VALIDATE_URL)

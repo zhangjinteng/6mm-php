@@ -5,7 +5,7 @@ declare(strict_types=1);
 require dirname(__DIR__) . '/vendor/autoload.php';
 
 use Illuminate\Database\Capsule\Manager as Capsule;
-use SixMm\Shared\TenantBrand\{DomainConfigStore, DomainConfigValidator, DomainConfigException};
+use SixMm\Shared\TenantBrand\{BrandTemplateSelection, DomainConfigStore, DomainConfigValidator, DomainConfigException};
 
 $capsule = new Capsule();
 $capsule->addConnection(['driver' => 'sqlite', 'database' => ':memory:']);
@@ -38,6 +38,24 @@ publicationFixture($db, [
 $store = new DomainConfigStore($db, true);
 $checks = 0;
 $check = function (bool $value) use (&$checks): void { ++$checks; if (!$value) throw new RuntimeException('Brand check failed #' . $checks); };
+$check(BrandTemplateSelection::fromConfig()->ids === ['template-1', 'template-2', '6mm']);
+$check(BrandTemplateSelection::fromConfig(' 6mm, template-1,6mm ')->ids === ['template-1', '6mm']);
+$check(BrandTemplateSelection::fromConfig('none')->ids === []);
+foreach (['', 'template-1,typo', 'all,6mm', false] as $invalid) {
+    $messages = [];
+    $check(BrandTemplateSelection::fromConfig($invalid, static function (string $message) use (&$messages): void {
+        $messages[] = $message;
+    })->ids === []);
+    $check(count($messages) === 1);
+}
+$restricted = BrandTemplateSelection::fromConfig('template-2');
+$restricted->assertChangeAllowed('6mm', '6mm');
+$restricted->assertChangeAllowed(null, 'template-1');
+$restricted->assertChangeAllowed('6mm', 'template-2');
+foreach (['template-1', null] as $blocked) {
+    try { $restricted->assertChangeAllowed('6mm', $blocked); throw new RuntimeException('Hidden template selected'); }
+    catch (DomainConfigException) { $check(true); }
+}
 $detail = $store->detail(['tenant_id' => '1']);
 $check(array_column($detail['sites'], 'site_id') === ['10']);
 $check(!str_contains(json_encode($detail), 'authPolicy'));
