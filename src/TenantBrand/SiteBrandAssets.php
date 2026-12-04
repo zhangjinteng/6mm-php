@@ -32,6 +32,11 @@ final class SiteBrandAssets
         $source = fn() => $this->siteTable($siteId, 'wl_site_domains')->orderByDesc('is_primary')->orderBy('domain')->first();
         $row = $preferPublished ? null : $source();
         if ($row === null) {
+            $draft = $this->siteTable($siteId, 'wl_sites')->first()->brand_draft ?? null;
+            if (!$preferPublished && $draft !== null) {
+                $values = json_decode($draft, true, 512, JSON_THROW_ON_ERROR);
+                return array_replace(array_fill_keys(self::FIELDS, null), array_intersect_key($values, array_flip(self::FIELDS)));
+            }
             $snapshot = $this->siteTable($siteId, 'wl_site_config_themes')->orderByDesc('config_version')->first();
             $row = $snapshot ? self::themeBrand(self::decodeTheme($snapshot, $siteId)) : ($preferPublished ? $source() : null);
         }
@@ -107,6 +112,15 @@ final class SiteBrandAssets
         return $values;
     }
 
+    public function writeDraft(string $siteId, int $tenantId, array $values, array $before): void
+    {
+        if (!$this->db->transactionLevel()) throw new \LogicException('Draft requires a transaction');
+        $this->siteTable($siteId, 'wl_sites')->where('tenant_id', $tenantId)->update([
+            'brand_draft'=>json_encode($values, JSON_THROW_ON_ERROR), 'updated_at'=>\Carbon\CarbonImmutable::now(),
+        ]);
+        $this->media($siteId, $tenantId, $values, $before, 'draft');
+    }
+
     /** Must be called inside the host's domain transaction, after its authorization and revision checks. */
     public function write(string $siteId, int $tenantId, array $values, array $before): void
     {
@@ -116,12 +130,20 @@ final class SiteBrandAssets
         if (array_filter($values, static fn ($v) => $v !== null) || $values !== $before) {
             $domains->update($values);
         }
+        $site = $this->siteTable($siteId, 'wl_sites')->where('tenant_id', $tenantId);
+        $promote = ($site->first()->brand_draft ?? null) !== null;
+        if ($promote) $site->update(['brand_draft'=>null]);
+        $this->media($siteId, $tenantId, $values, $promote ? [] : $before, 'published');
+    }
+
+    private function media(string $siteId, int $tenantId, array $values, array $before, string $state): void
+    {
         if ($this->db->getDriverName() !== 'pgsql') return;
         $media = new MediaRegistry();
         foreach (['logo_url', 'favicon_url'] as $field) {
-            if ($values[$field] === $before[$field]) continue;
+            if (array_key_exists($field, $before) && $values[$field] === $before[$field]) continue;
             $media->checkMediaReferences('platform_admin', 'white_label', $tenantId, 'brand', 'site', $siteId,
-                $field, 'published', $media->idsForUrl($values[$field], $field));
+                $field, $state, $media->idsForUrl($values[$field], $field));
         }
     }
 }

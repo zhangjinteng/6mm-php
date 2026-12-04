@@ -137,6 +137,16 @@ final class DomainConfigStore
             $names = array_column($desired, 'domain');
             [$version, $old] = $writer->latest((int)$site->tenant_id, (int)$site->site_id);
             if ((string)$version !== (string)($input['expected_config_version'] ?? '')) $this->reject('站点配置已变化，请重新加载后保存');
+            if (!$old && $current === [] && $desired === [] && !$lastUnbind) {
+                $changed = $beforeBrand !== $desiredBrand;
+                if ($changed) {
+                    $this->assets()->writeDraft((string)$site->site_id, (int)$site->tenant_id, $desiredBrand, $beforeBrand);
+                    $audit(['tenant_id'=>(string)$site->tenant_id, 'site_id'=>(string)$site->site_id,
+                        'before_brand'=>$beforeBrand, 'after_brand'=>$desiredBrand, 'snapshot_version'=>'0', 'draft'=>true], $timestamp);
+                }
+                return ['changed'=>$changed, 'config_version'=>'0', 'snapshot_version'=>'0', 'updated_at'=>$timestamp,
+                    'revision'=>$this->revision([]), 'brand_revision'=>SiteBrandAssets::revision($desiredBrand)];
+            }
             if (!$old) $this->reject('站点尚未发布，请先由平台完成初始化');
             $oldDomains = $old->domains;
             sort($oldDomains, SORT_STRING);

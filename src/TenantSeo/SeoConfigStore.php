@@ -176,8 +176,14 @@ final class SeoConfigStore
             $storedTranslations = $this->table('wl_site_seo_configs')->where('site_id', $site->site_id)->value('translations');
             $encodedTranslations = SeoTranslations::withHome($storedTranslations, $translations);
             $token = $input['google_verification_token'] === '' ? null : $input['google_verification_token'];
+            if ($token === null && !$before['primary_domain'] && trim($input['verification_domain'] ?? '') !== '') {
+                $this->reject('请同时填写 Google 验证令牌和预期验证域名，或将两项都留空');
+            }
             $domain = $token !== null ? strtolower(trim($input['verification_domain'] ?? '')) : null;
-            if ($token !== null && (!$before['primary_domain'] || $domain !== $before['primary_domain'])) {
+            if ($token !== null && (!preg_match('/^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/D', $domain))) {
+                $this->reject('请填写完整的预期验证域名，不包含协议、端口或路径');
+            }
+            if ($token !== null && $before['primary_domain'] !== null && $domain !== $before['primary_domain']) {
                 $this->reject('Google 验证令牌必须绑定当前主域名，请清除旧令牌或重新配置');
             }
             $values = ['indexing_enabled' => $input['indexing_enabled'], 'default_locale' => $input['default_locale'],

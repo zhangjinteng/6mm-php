@@ -23,5 +23,10 @@ foreach (['src', 'database', 'docs', 'tests/fixtures'] as $directory) {
     foreach ($files as $file) if ($file->isFile()) $zip->addFile($file->getPathname(), substr($file->getPathname(), strlen($root) + 1));
 }
 foreach (['README.md', 'LICENSE'] as $file) if (is_file($root.'/'.$file)) $zip->addFile($root.'/'.$file, $file);
+// The admin Docker images install this isolated dependency from its own lockfile.
+foreach (['composer.json', 'composer.lock', 'invoke.php'] as $file) {
+    $relative = 'integrations/domain-lambda/'.$file;
+    $zip->addFile($root.'/'.$relative, $relative);
+}
 $zip->close();
 echo $path."\n";

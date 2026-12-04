@@ -26,6 +26,7 @@ $db->statement('CREATE TABLE wl_agreements (id integer primary key, scope_type t
 themeFixture($db); ThemeRedisOutboxSchema::create($db);
 $db->table('wl_tenants')->insert([['tenant_id'=>1,'tenant_name'=>'White label A','status'=>'enabled'],['tenant_id'=>2,'tenant_name'=>'White label B','status'=>'enabled']]);
 $db->table('wl_sites')->insert([['site_id'=>10,'tenant_id'=>1,'site_name'=>'Site A','status'=>'enabled'],['site_id'=>20,'tenant_id'=>2,'site_name'=>'Site B','status'=>'enabled']]);
+$db->table('wl_site_domains')->insert(['site_id'=>10,'domain'=>'site-a.example','is_primary'=>true]);
 $db->table('partner_account_profiles')->insert([
     ['home_site_id'=>10,'agent_id'=>null,'support_email'=>'a@example.com','legal_entity_name'=>'Company A'],
     ['home_site_id'=>10,'agent_id'=>5,'support_email'=>'merchant@example.com','legal_entity_name'=>'Merchant company'],

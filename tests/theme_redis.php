@@ -52,6 +52,14 @@ $outbox = new ThemeRedisOutbox($publisher, true, static function ($safe) use (&$
 $writer = new ThemeSnapshotWriter($table, $outbox);
 $sync = fn () => $db->transaction(fn () => $writer->sync(1,910024,7,'test:7','fixture'));
 $key = 'wl:site:config:theme:910024';
+
+// A source-only save on an unpublished site must not create a snapshot or queue a Redis write.
+$check($sync() === ['changed' => false, 'site_id' => '910024', 'config_version' => '0']);
+$check(!$db->table('wl_site_config_themes')->exists());
+$check(!$db->table(ThemeRedisOutbox::TABLE)->exists());
+$check($redis->calls === 0);
+
+$db->table('wl_site_domains')->insert(['site_id' => 910024, 'domain' => 'site.example', 'is_primary' => true]);
 $db->transaction(function () use ($db, $writer, $redis, $check): void {
     $writer->sync(1,910024,7,'test:7','first');
     $check($redis->calls === 0);
@@ -59,6 +67,7 @@ $db->transaction(function () use ($db, $writer, $redis, $check): void {
 });
 $check($redis->calls === 1 && isset($redis->hashes[$key]));
 $row = $db->table('wl_site_config_themes')->sole();
+$check(json_decode($row->payload, true, 512, JSON_THROW_ON_ERROR)['bindings'] === [['domain' => 'site.example', 'isPrimary' => true]]);
 $check($redis->hashes[$key]['payload'] === $row->payload && $redis->hashes[$key]['payload_sha256'] === $row->payload_sha256);
 $check($redis->hashes[$key]['previous_config_version'] === '');
 $check((int)$db->table(ThemeRedisOutbox::TABLE)->sole()->synced_version === (int)$row->config_version);

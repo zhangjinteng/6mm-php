@@ -54,11 +54,15 @@ final class ThemeSnapshotWriter
         $latest = $this->siteRows('wl_site_config_themes', $site)->orderByDesc('config_version')->first();
         $old = $latest ? SiteBrandAssets::decodeTheme($latest, (string)$site) : null;
         $domains = $this->siteRows('wl_site_domains', $site)->orderByDesc('is_primary')->orderBy('domain')->get();
+        // Source-only saves (including channels and compliance) cannot publish a new site.
+        if (!$latest && $publicationVersion === null && $domains->isEmpty()) {
+            return ['changed'=>false, 'site_id'=>(string)$site, 'config_version'=>'0'];
+        }
         if ($bindingsOnly && $old) {
             $data = $old;
             $data->bindings = $domains->map(fn ($d)=>['domain'=>$d->domain,'isPrimary'=>(bool)$d->is_primary])->all();
             // A verification token belongs to the verified hostname, not its replacement.
-            if ($domains->isNotEmpty() && isset($data->config->seo)) {
+            if (isset($data->config->seo)) {
                 $primary = $domains->first(fn ($d)=>(bool)$d->is_primary)?->domain;
                 $seo = $this->siteRows('wl_site_seo_configs', $site)->first();
                 $data->config->seo->googleSiteVerification = $primary && $seo?->verification_domain === $primary

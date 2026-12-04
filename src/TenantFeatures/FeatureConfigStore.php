@@ -140,12 +140,14 @@ final class FeatureConfigStore
             $before = $this->values($rows);
             $changes = [];
             foreach ($input['features'] as $code => $enabled) if ($before[$code] !== $enabled) $changes[$code] = $enabled;
+            [$expected] = $writer->latest((int) $tenant->tenant_id, (int) $site->site_id);
+            $draft = $expected === 0 && !$this->table('wl_site_domains')->where('site_id', $site->site_id)->exists();
             if (!$changes) {
+                if ($draft) return ['changed'=>false, 'detail'=>$this->detail($input)];
                 (new \SixMm\Shared\TenantConfig\ThemeSnapshotWriter($this->table(...)))->sync(
                     (int)$tenant->tenant_id, (int)$site->site_id, $operatorId, $actor, '保存功能开关');
                 return ['changed' => false, 'detail' => $this->detail($input)];
             }
-            [$expected] = $writer->latest((int) $tenant->tenant_id, (int) $site->site_id);
             $clock = CarbonImmutable::now();
             $latest = $this->latestUpdatedAt($rows);
             if ($latest && $clock->lessThanOrEqualTo(CarbonImmutable::parse($latest))) $clock = CarbonImmutable::parse($latest)->addMicrosecond();
@@ -160,7 +162,7 @@ final class FeatureConfigStore
                         'module_code' => $code, 'module_type' => 'feature', 'created_at' => $now]);
                 }
             }
-            $writer->append((int) $tenant->tenant_id, (int) $site->site_id, $expected, $operatorId, $actor, '保存功能开关');
+            if (!$draft) $writer->append((int) $tenant->tenant_id, (int) $site->site_id, $expected, $operatorId, $actor, '保存功能开关');
             $audit(['tenant_id' => (string) $tenant->tenant_id, 'site_id' => (string) $site->site_id,
                 'before' => array_intersect_key($before, $changes), 'features' => $changes, 'updated_at' => $now], $now);
             return ['changed' => true, 'detail' => $this->detail($input)];
