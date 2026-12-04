@@ -11,10 +11,11 @@ use SixMm\Shared\Media\MediaRegistry;
 final class SiteBrandAssets
 {
     public const FIELDS = ['template_id', 'logo_url', 'favicon_url', 'color_primary', 'logo_text'];
+    public const TEMPLATE_COLORS = ['template-1' => '#FFB13F', 'template-2' => '#B7F214', '6mm' => '#0ACCAA'];
 
     public static function appearance(?string $template, ?string $color): array
     {
-        return ['schemaVersion' => 1, 'colorPrimary' => $color ?? ($template === 'template-2' ? '#B7F214' : '#FFB13F')];
+        return ['schemaVersion' => 1, 'colorPrimary' => $color ?? self::TEMPLATE_COLORS[$template] ?? self::TEMPLATE_COLORS['template-1']];
     }
 
     public function __construct(private ConnectionInterface $db, private ?string $schema = null) {}
@@ -62,7 +63,7 @@ final class SiteBrandAssets
     public static function rules(): array
     {
         return ['expected_brand_revision' => 'sometimes|required|string|size:64|regex:/^[a-f0-9]+$/D',
-            'template_id' => 'sometimes|nullable|string|in:template-1,template-2',
+            'template_id' => 'sometimes|nullable|string|in:'.implode(',', array_keys(self::TEMPLATE_COLORS)),
             'logo_text' => 'sometimes|nullable|string|max:64',
             'color_primary' => ['sometimes', 'nullable', 'string', 'regex:/^#[0-9a-fA-F]{6}$/D'],
             'logo_url' => ['sometimes', 'nullable', 'string', 'max:2048', 'url', 'regex:~^https://[^/@?#\\s]+(?:[/?#][^\\s]*)?$~iD'],
@@ -91,8 +92,8 @@ final class SiteBrandAssets
             }
             $values['color_primary'] = strtoupper($values['color_primary']);
         }
-        if ($values['template_id'] !== null && !in_array($values['template_id'], ['template-1', 'template-2'], true)) {
-            throw new DomainConfigException('请选择主题1或主题2');
+        if ($values['template_id'] !== null && !in_array($values['template_id'], array_keys(self::TEMPLATE_COLORS), true)) {
+            throw new DomainConfigException('不支持的站点模板');
         }
         foreach (['logo_url', 'favicon_url'] as $key) {
             $url = $values[$key];

@@ -102,6 +102,9 @@ foreach ([
 $db->table('wl_channel_configs')->insert(['tenant_id'=>2,'customer_service'=>'{"provider":"6mm","status":"bound","appKey":"foreign-key"}']);
 $sync();
 $check(!str_contains(json_encode($latestPayload()),'foreign-key'));
+$db->table('wl_site_domains')->where('site_id',10)->update(['template_id'=>'6mm']);
+$sync();
+$check($latestPayload()['config']['templateId'] === '6mm' && $latestPayload()['config']['appearance']['colorPrimary'] === '#0ACCAA');
 $db->table('wl_site_config_themes')->delete();
 $check($sync(1,null)['changed'] && $db->table('wl_site_config_themes')->sole()->site_id===10);
 $db->table('wl_site_config_themes')->update(['payload_sha256'=>str_repeat('0',64)]);
