@@ -10,6 +10,8 @@ use Throwable;
 
 class GoogleTranslationClient
 {
+    public const MAX_TEXTS = 128;
+    public const MAX_SOURCE_BYTES = 90000;
     private ?string $apiKey = null;
 
     /** Clone per request/job; never mutate process-global config in a long-lived worker. */
@@ -32,16 +34,22 @@ class GoogleTranslationClient
 
     public function translate(string $source, string $from, string $to, bool $html, int $timeout = 30): string
     {
+        return $this->translateBatch([$source], $from, $to, $html, $timeout)[0];
+    }
+
+    /** @param list<string> $sources @return list<string> in the same order as q */
+    public function translateBatch(array $sources, string $from, string $to, bool $html, int $timeout = 30): array
+    {
         if (!$this->configured()) {
             throw new RuntimeException('GOOGLE_CREDENTIAL_MISSING');
         }
         // Keep requests within our service budget; do not split HTML at arbitrary offsets.
-        if (strlen($source) > 90000) {
+        if (!$sources || count($sources) > self::MAX_TEXTS || array_sum(array_map('strlen', $sources)) > self::MAX_SOURCE_BYTES) {
             throw new RuntimeException('SOURCE_TOO_LONG');
         }
         try {
             $response = Http::timeout($timeout)->withOptions(['allow_redirects' => false, 'connect_timeout' => 5])->withHeaders(['X-Goog-Api-Key' => $this->key()])->post('https://translation.googleapis.com/language/translate/v2', [
-                'q' => [$source],
+                'q' => array_values($sources),
                 'source' => TranslationCatalog::googleLocale($from),
                 'target' => TranslationCatalog::googleLocale($to),
                 'format' => $html ? 'html' : 'text',
@@ -53,11 +61,17 @@ class GoogleTranslationClient
         if (!$response->successful()) {
             throw new RuntimeException('GOOGLE_HTTP_' . $response->status());
         }
-        $text = $response->json('data.translations.0.translatedText');
-        if (!is_string($text) || trim($text) === '') {
+        $rows = $response->json('data.translations');
+        if (!is_array($rows) || !array_is_list($rows) || count($rows) !== count($sources)) {
             throw new RuntimeException('GOOGLE_EMPTY_RESPONSE');
         }
-        return $html ? $text : html_entity_decode($text, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        $translations = [];
+        foreach ($rows as $row) {
+            $text = $row['translatedText'] ?? null;
+            if (!is_string($text) || trim($text) === '') throw new RuntimeException('GOOGLE_EMPTY_RESPONSE');
+            $translations[] = $html ? $text : html_entity_decode($text, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+        }
+        return $translations;
     }
 
     /** Bounded parallel plain-text requests, using the same credential/transport as CMS and SEO. */

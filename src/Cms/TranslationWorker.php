@@ -25,131 +25,162 @@ class TranslationWorker
         $processed = 0;
         $start = microtime(true);
         while ($processed < $limit && microtime(true) - $start < $seconds) {
-            $item = $this->claim();
-            if (!$item) {
+            $items = $this->claimBatch(min($limit - $processed, GoogleTranslationClient::MAX_TEXTS));
+            if (!$items) {
                 break;
             }
+            $first = $items[0];
             $error = null;
-            $text = null;
+            $texts = [];
             try {
-                $setting = $this->s->connection()->table('cms.translation_settings')->where('id', $item->setting_id)->first();
+                $setting = $this->s->connection()->table('cms.translation_settings')->where('id', $first->setting_id)->first();
                 if (!$setting) throw new \RuntimeException('GOOGLE_CREDENTIAL_MISSING');
-                $text = $this->google->withApiKey((new TranslationCredential())->resolve($setting))
-                    ->translate($item->source_text_snapshot, $item->source_locale, $item->target_locale, $item->field_name === 'body_html', (int) $item->request_timeout_seconds);
+                $texts = $this->google->withApiKey((new TranslationCredential())->resolve($setting))
+                    ->translateBatch(array_column($items, 'source_text_snapshot'), $first->source_locale, $first->target_locale, $first->field_name === 'body_html', (int) $first->request_timeout_seconds);
             } catch (Throwable $e) {
                 $error = preg_match('/^(GOOGLE_[A-Z0-9_]+|SOURCE_TOO_LONG)$/D', $e->getMessage()) ? $e->getMessage() : 'TRANSLATION_FAILED';
             }
-            $this->finish($item, $text, $error);
-            $processed++;
+            foreach ($items as $index => $item) {
+                $this->finish($item, $texts[$index] ?? null, $error);
+                $processed++;
+            }
         }
         return ['processed' => $processed];
     }
 
     public function claim(): ?object
     {
+        return $this->claimBatch(1)[0] ?? null;
+    }
+
+    private function eligibleItems(): Builder
+    {
         $db = $this->s->connection();
-        $candidates = $db->table('cms.translation_job_items as i')->join('cms.translation_jobs as j', 'j.id', '=', 'i.job_id')->whereIn('j.status', ['queued', 'running'])->where(function (Builder $q): void {
+        return $db->table('cms.translation_job_items as i')->join('cms.translation_jobs as j', 'j.id', '=', 'i.job_id')->whereIn('j.status', ['queued', 'running'])->where(function (Builder $q): void {
             $q->where('i.status', 'queued')->orWhere(function (Builder $q): void {
                 $q->where('i.status', 'failed')->whereNotNull('i.next_attempt_at')->where('i.next_attempt_at', '<=', now());
             })->orWhere(function (Builder $q): void {
                 $q->where('i.status', 'running')->where('i.lease_until', '<=', now());
             });
-        })->orderBy('i.id')->limit(50)->get(['i.id', 'i.space_id', 'i.job_id']);
+        })->orderBy('i.id');
+    }
+
+    private function claimBatch(int $limit): array
+    {
+        $db = $this->s->connection();
+        $candidates = $this->eligibleItems()->limit(50)->get(['i.id', 'i.space_id', 'i.job_id']);
         foreach ($candidates as $candidate) {
-            $claimed = $db->transaction(function () use ($db, $candidate): ?object {
+            $claimed = $db->transaction(function () use ($db, $candidate, $limit): array {
                 $job = $db->table('cms.translation_jobs')->where('space_id', $candidate->space_id)->where('id', $candidate->job_id)->first();
                 if (!$job || !in_array($job->status, ['queued', 'running'], true)) {
-                    return null;
+                    return [];
                 }
                 $space = $this->s->jobSpace($job, true);
-                $item = $db->table('cms.translation_job_items')->where('id', $candidate->id)->lock('FOR UPDATE SKIP LOCKED')->first();
-                if (!$item || in_array($item->status, ['succeeded', 'skipped', 'cancelled'], true)) {
-                    return null;
-                }
-                if ($item->status === 'running' && CarbonImmutable::parse($item->lease_until)->isFuture()) {
-                    return null;
-                }
-                if ($item->status === 'failed' && (!$item->next_attempt_at || CarbonImmutable::parse($item->next_attempt_at)->isFuture())) {
-                    return null;
-                }
+                $eligible = $this->eligibleItems()->where('i.space_id', $candidate->space_id)->where('i.job_id', $job->id)
+                    ->lock('FOR UPDATE OF i SKIP LOCKED');
+                $first = (clone $eligible)->where('i.id', $candidate->id)->first(['i.*']);
+                if (!$first) return [];
                 $setting = $db->table('cms.translation_settings')->where('id', $job->setting_id)->first();
-                // Operator-requested jobs remain valid when automatic translation is disabled.
-                if (!$space->is_enabled || !$setting || (string) $space->translation_setting_id !== (string) $job->setting_id || $space->source_locale !== $job->source_locale || !in_array($item->target_locale, $this->s->targets($space), true) || $setting->provider !== 'google' || $setting->api_version !== 'v2') {
-                    $db->table('cms.translation_job_items')->where('id', $item->id)->update([
-                        'status' => 'skipped',
-                        'error_code' => 'CONFIGURATION_CHANGED',
-                        'finished_at' => now(),
-                        'updated_at' => now(),
-                        'lease_until' => null,
-                        'worker_token' => null,
-                        'next_attempt_at' => null,
-                    ]);
-                    $this->aggregate((int) $job->id);
-                    return null;
-                }
-                if ($item->attempt_count >= $setting->max_attempts) {
-                    $db->table('cms.translation_job_items')->where('id', $item->id)->update([
-                        'status' => 'failed',
-                        'error_code' => 'ATTEMPTS_EXHAUSTED',
-                        'finished_at' => now(),
-                        'updated_at' => now(),
-                        'lease_until' => null,
-                        'worker_token' => null,
-                        'next_attempt_at' => null,
-                    ]);
-                    $this->aggregate((int) $job->id);
-                    return null;
-                }
-                $kind = $item->category_id ? 'category' : 'content';
-                $id = $item->category_id ?: $item->content_id;
-                $entity = $db->table('cms.' . ($kind === 'category' ? 'categories' : 'contents'))->where('space_id', $space->id)->where('id', $id)->whereNull('deleted_at')->first();
-                $unchanged = $entity && isset(TranslationCatalog::MODULES[$entity->module]);
-                if ($unchanged) {
-                    $spec = TranslationCatalog::spec($entity->module, $kind);
-                    $unchanged = in_array($item->field_name, $spec['fields'], true) && TranslationCatalog::sourceHash((string) ($entity->{$item->field_name} ?? '')) === $item->source_hash;
-                    $target = $this->s->targetQuery($spec, (int) $space->id, (int) $id, $item->field_name, $item->target_locale)->first();
-                    $unchanged = $unchanged && (string) ($target->row_version ?? 0) === (string) $item->expected_target_version;
-                }
-                if (!$unchanged) {
-                    $db->table('cms.translation_job_items')->where('id', $item->id)->update([
-                        'status' => 'skipped',
-                        'error_code' => 'SOURCE_OR_TARGET_CHANGED',
-                        'finished_at' => now(),
-                        'updated_at' => now(),
-                        'lease_until' => null,
-                        'worker_token' => null,
-                        'next_attempt_at' => null,
-                    ]);
-                    $this->aggregate((int) $job->id);
-                    return null;
-                }
-                $running = $db->table('cms.translation_job_items as i')->join('cms.translation_jobs as j', 'j.id', '=', 'i.job_id')->where('j.setting_id', $setting->id)->where('i.status', 'running')->where('i.lease_until', '>', now())->count();
-                if ($running >= $setting->concurrency_limit) {
-                    return null;
-                }
+                // A worker token leases one provider request, which may contain several items.
+                $running = $db->table('cms.translation_job_items as i')->join('cms.translation_jobs as j', 'j.id', '=', 'i.job_id')
+                    ->where('j.setting_id', $job->setting_id)->where('i.status', 'running')->where('i.lease_until', '>', now())
+                    ->distinct()->count('i.worker_token');
+                if ($setting && $running >= $setting->concurrency_limit) return [];
+
                 $token = (string) Str::uuid();
-                $db->table('cms.translation_job_items')->where('id', $item->id)->update([
-                    'status' => 'running',
-                    'attempt_count' => $item->attempt_count + 1,
-                    'lease_until' => now()->addSeconds($setting->request_timeout_seconds + 30),
-                    'worker_token' => $token,
-                    'next_attempt_at' => null,
-                    'updated_at' => now(),
-                ]);
+                if (!$this->leaseItem($first, $job, $space, $setting, $token)) return [];
+                $items = [$first];
+                // Budget for the JSON wire representation, including escaped Unicode and quotes.
+                $bytes = strlen(json_encode($first->source_text_snapshot, JSON_THROW_ON_ERROR));
+                if ($limit > 1 && $bytes < GoogleTranslationClient::MAX_SOURCE_BYTES) {
+                    $siblings = $eligible->where('i.id', '<>', $first->id)->where('i.target_locale', $first->target_locale)
+                        ->where('i.field_name', $first->field_name === 'body_html' ? '=' : '<>', 'body_html')
+                        ->limit($limit - 1)->get(['i.*']);
+                    foreach ($siblings as $sibling) {
+                        $size = 1 + strlen(json_encode($sibling->source_text_snapshot, JSON_THROW_ON_ERROR));
+                        if ($bytes + $size > GoogleTranslationClient::MAX_SOURCE_BYTES) break;
+                        if ($this->leaseItem($sibling, $job, $space, $setting, $token)) {
+                            $items[] = $sibling;
+                            $bytes += $size;
+                        }
+                    }
+                }
                 $db->table('cms.translation_jobs')->where('id', $job->id)->update(['status' => 'running', 'started_at' => $job->started_at ?: now(), 'updated_at' => now()]);
-                $item->worker_token = $token;
-                $item->setting_id = $job->setting_id;
-                $item->attempt_count++;
-                $item->source_locale = $job->source_locale;
-                $item->request_timeout_seconds = $setting->request_timeout_seconds;
-                $item->max_attempts = $setting->max_attempts;
-                return $item;
+                return $items;
             });
-            if ($claimed) {
-                return $claimed;
-            }
+            if ($claimed) return $claimed;
         }
-        return null;
+        return [];
+    }
+
+    private function leaseItem(object $item, object $job, object $space, ?object $setting, string $token): bool
+    {
+        $db = $this->s->connection();
+        // Operator-requested jobs remain valid when automatic translation is disabled.
+        if (!$space->is_enabled || !$setting || (string) $space->translation_setting_id !== (string) $job->setting_id || $space->source_locale !== $job->source_locale || !in_array($item->target_locale, $this->s->targets($space), true) || $setting->provider !== 'google' || $setting->api_version !== 'v2') {
+            $db->table('cms.translation_job_items')->where('id', $item->id)->update([
+                'status' => 'skipped',
+                'error_code' => 'CONFIGURATION_CHANGED',
+                'finished_at' => now(),
+                'updated_at' => now(),
+                'lease_until' => null,
+                'worker_token' => null,
+                'next_attempt_at' => null,
+            ]);
+            $this->aggregate((int) $job->id);
+            return false;
+        }
+        if ($item->attempt_count >= $setting->max_attempts) {
+            $db->table('cms.translation_job_items')->where('id', $item->id)->update([
+                'status' => 'failed',
+                'error_code' => 'ATTEMPTS_EXHAUSTED',
+                'finished_at' => now(),
+                'updated_at' => now(),
+                'lease_until' => null,
+                'worker_token' => null,
+                'next_attempt_at' => null,
+            ]);
+            $this->aggregate((int) $job->id);
+            return false;
+        }
+        $kind = $item->category_id ? 'category' : 'content';
+        $id = $item->category_id ?: $item->content_id;
+        $entity = $db->table('cms.' . ($kind === 'category' ? 'categories' : 'contents'))->where('space_id', $space->id)->where('id', $id)->whereNull('deleted_at')->first();
+        $unchanged = $entity && isset(TranslationCatalog::MODULES[$entity->module]);
+        if ($unchanged) {
+            $spec = TranslationCatalog::spec($entity->module, $kind);
+            $unchanged = in_array($item->field_name, $spec['fields'], true) && TranslationCatalog::sourceHash((string) ($entity->{$item->field_name} ?? '')) === $item->source_hash;
+            $target = $this->s->targetQuery($spec, (int) $space->id, (int) $id, $item->field_name, $item->target_locale)->first();
+            $unchanged = $unchanged && (string) ($target->row_version ?? 0) === (string) $item->expected_target_version;
+        }
+        if (!$unchanged) {
+            $db->table('cms.translation_job_items')->where('id', $item->id)->update([
+                'status' => 'skipped',
+                'error_code' => 'SOURCE_OR_TARGET_CHANGED',
+                'finished_at' => now(),
+                'updated_at' => now(),
+                'lease_until' => null,
+                'worker_token' => null,
+                'next_attempt_at' => null,
+            ]);
+            $this->aggregate((int) $job->id);
+            return false;
+        }
+        $db->table('cms.translation_job_items')->where('id', $item->id)->update([
+            'status' => 'running',
+            'attempt_count' => $item->attempt_count + 1,
+            'lease_until' => now()->addSeconds($setting->request_timeout_seconds + 30),
+            'worker_token' => $token,
+            'next_attempt_at' => null,
+            'updated_at' => now(),
+        ]);
+        $item->worker_token = $token;
+        $item->setting_id = $job->setting_id;
+        $item->attempt_count++;
+        $item->source_locale = $job->source_locale;
+        $item->request_timeout_seconds = $setting->request_timeout_seconds;
+        $item->max_attempts = $setting->max_attempts;
+        return true;
     }
 
     public function finish(object $item, ?string $text, ?string $error): void
