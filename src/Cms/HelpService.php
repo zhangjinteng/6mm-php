@@ -138,6 +138,7 @@ class HelpService
             'source_locale' => $space->source_locale ?? 'zh-CN',
             'cms_source_options' => $this->cmsSourceOptions(),
             'statistics_scope' => 'template',
+            'category_image_presets' => $this->categoryImagePresets(HelpCategoryImages::PRESETS),
             'categories' => $categories->map(function (object $category) use ($categories): array {
                 $parent = $category->parent_id ? $categories->get($category->parent_id) : null;
                 return $this->row($category) + [

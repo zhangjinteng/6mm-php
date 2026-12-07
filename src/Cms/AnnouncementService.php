@@ -16,22 +16,6 @@ class AnnouncementService
 {
     use HasCmsSourceScope, HasCategoryImage;
 
-    private function categoryImagePresets(): array
-    {
-        $files = $this->db()->table('cms.media_files')
-            ->where(['owner_type' => 'platform', 'owner_id' => 0, 'storage_status' => 'available'])
-            ->where('imgbed_instance', config('imgbed.instance'))
-            ->whereIn('public_url', array_keys(AnnouncementCategoryImages::PRESETS))
-            ->orderBy('id')->pluck('id', 'public_url');
-        $options = [];
-        foreach (AnnouncementCategoryImages::PRESETS as $url => $preset) {
-            if ($files->has($url)) {
-                $options[] = ['url' => $url, 'name' => $preset['name'], 'media_id' => (string) $files->get($url)];
-            }
-        }
-        return $options;
-    }
-
     public static function identityRules(bool $edit): array
     {
         return [
@@ -151,7 +135,7 @@ class AnnouncementService
         return [
             'source_locale' => $space->source_locale ?? 'zh-CN',
             'cms_source_options' => $this->cmsSourceOptions(),
-            'category_image_presets' => $this->categoryImagePresets(),
+            'category_image_presets' => $this->categoryImagePresets(AnnouncementCategoryImages::PRESETS),
             'categories' => $categories->map(function (object $category) use ($categories): array {
                 $parent = $category->parent_id ? $categories->get($category->parent_id) : null;
                 return $this->row($category) + [

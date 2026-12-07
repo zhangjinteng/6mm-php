@@ -8,6 +8,22 @@ use SixMm\Shared\Media\MediaRegistry;
 
 trait HasCategoryImage
 {
+    private function categoryImagePresets(array $presets): array
+    {
+        $files = $this->db()->table('cms.media_files')
+            ->where(['owner_type' => 'platform', 'owner_id' => 0, 'storage_status' => 'available'])
+            ->where('imgbed_instance', config('imgbed.instance'))
+            ->whereIn('public_url', array_keys($presets))
+            ->orderBy('id')->pluck('id', 'public_url');
+        $options = [];
+        foreach ($presets as $url => $preset) {
+            if ($files->has($url)) {
+                $options[] = ['url' => $url, 'name' => $preset['name'], 'media_id' => (string) $files->get($url)];
+            }
+        }
+        return $options;
+    }
+
     private function categoryImage(array $result, int $id, string $module): array
     {
         $owner = (int) ($result['cms_tenant_id'] ?? 0);
