@@ -11,6 +11,7 @@ use SixMm\Shared\TenantConfig\ConfigSnapshotWriter;
 final class DomainBindings
 {
     private const NEW_BINDINGS_PER_24H = 3;
+    private const RETRY_STATES = ['creating','provisioning','pending_validation','deploying','publishing','deleting'];
 
     public function __construct(private ConnectionInterface $db, private BindingDns $dns, private string $actor,
         private string $prefix = 'control_plane.') {}
@@ -78,7 +79,10 @@ final class DomainBindings
             return ['domain'=>$b->domain,'status'=>$waiting && !$records ? 'waiting_for_platform_ips' : $b->status,
                 'ownershipVerified'=>!empty($details['ownershipVerified']) || in_array($b->status, ['creating','provisioning','pending_validation','deploying','publishing','active','certificate_error'],true),
                 'progress'=>(object)array_intersect_key($details,array_flip(['certificateStatus','deploymentStatus','domainStatus'])),
-                'dnsRecords'=>$records,'error'=>$b->last_error,'retryable'=>!$b->next_check_at && (int)$b->attempts>=10];
+                'dnsRecords'=>$records,'error'=>$b->last_error,'retryable'=>!$b->next_check_at && (int)$b->attempts>=10,
+                'canRetryEarly'=>in_array($b->status,self::RETRY_STATES,true) && !$b->lease_id && $b->last_error !== null
+                    && (int)$b->attempts > 0 && (int)$b->attempts < 10 && $b->next_check_at !== null
+                    && strtotime($b->next_check_at) > time()];
         })->all();
     }
 
@@ -163,8 +167,13 @@ final class DomainBindings
     public function retry(int $tenant,int $site,string $domain): void
     {
         $this->site($tenant,$site);
-        $this->scoped($tenant,$site)->where('domain',DomainDns::normalize($domain))->whereNull('next_check_at')
-            ->where('attempts','>=',10)->update(['attempts'=>0,'last_error'=>null,'next_check_at'=>$this->now(),'updated_at'=>$this->now()]);
+        $now = $this->now();
+        $row = $this->scoped($tenant,$site)->where('domain',DomainDns::normalize($domain))->whereNull('lease_id');
+        if ((clone $row)->whereNull('next_check_at')->where('attempts','>=',10)
+            ->update(['attempts'=>0,'last_error'=>null,'next_check_at'=>$now,'updated_at'=>$now])) return;
+        // Only shorten an outstanding backoff; a manual click does not buy extra attempts.
+        $row->whereIn('status',self::RETRY_STATES)->whereBetween('attempts',[1,9])->whereNotNull('last_error')
+            ->where('next_check_at','>',$now)->update(['last_error'=>null,'next_check_at'=>$now,'updated_at'=>$now]);
     }
 
     /** Called inside the existing ordinary brand save transaction, NOT the trusted lifecycle publisher. */
