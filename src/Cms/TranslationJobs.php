@@ -50,47 +50,58 @@ class TranslationJobs
             if (!empty($p['keyword'])) {
                 $q->where($p['kind'] === 'category' ? 'name' : 'title', 'ILIKE', '%' . $p['keyword'] . '%');
             }
-            $limit = (int) config('cms_translation.max_batch_records', 200);
-            $rows = $q->orderBy('id')->limit($limit + 1)->get();
-            if ($rows->count() > $limit) {
-                $s->fail('单次最多翻译 ' . $limit . ' 条内容，请使用搜索缩小范围');
-            }
-            if ($rows->isEmpty()) {
-                $s->fail('没有可翻译的内容');
-            }
-            $existing = $s->translationRows($spec, (int) $space->id, $rows->pluck('id')->all());
+            $recordLimit = (int) config('cms_translation.max_batch_records', 200);
+            $itemLimit = (int) config('cms_translation.max_job_items', 5000);
+            $found = false;
+            $pendingRecords = 0;
             $items = [];
-            foreach ($rows as $row) {
-                foreach ($fields as $field) {
-                    $source = (string) ($row->{$field} ?? '');
-                    if (trim($source) === '') {
-                        continue;
-                    }
-                    foreach ($locales as $locale) {
-                        $target = $existing[$row->id][$field][$locale] ?? null;
-                        $hash = TranslationCatalog::sourceHash($source);
-                        if ($target && $target->status === 'ready' && $target->source_hash === $hash) {
+            $q->select(array_merge(['id'], $fields))->chunkById(50, function ($rows) use (
+                $s, $spec, $space, $fields, $locales, $recordLimit, $itemLimit, &$found, &$pendingRecords, &$items
+            ): void {
+                $found = true;
+                $existing = $s->translationRows($spec, (int) $space->id, $rows->pluck('id')->all());
+                foreach ($rows as $row) {
+                    $pending = false;
+                    foreach ($fields as $field) {
+                        $source = (string) ($row->{$field} ?? '');
+                        if (trim($source) === '') {
                             continue;
                         }
-                        $items[] = [
-                            'space_id' => $space->id,
-                            $spec['fk'] => $row->id,
-                            'field_name' => $field,
-                            'target_locale' => $locale,
-                            'source_text_snapshot' => $source,
-                            'source_hash' => $hash,
-                            'expected_target_version' => $target->row_version ?? 0,
-                            'created_at' => now(),
-                            'updated_at' => now(),
-                        ];
+                        $hash = TranslationCatalog::sourceHash($source);
+                        foreach ($locales as $locale) {
+                            $target = $existing[$row->id][$field][$locale] ?? null;
+                            if ($target && $target->status === 'ready' && $target->source_hash === $hash) {
+                                continue;
+                            }
+                            if (!$pending) {
+                                $pending = true;
+                                if (++$pendingRecords > $recordLimit) {
+                                    $s->fail('待翻译内容超过 ' . $recordLimit . ' 条，请使用搜索缩小范围');
+                                }
+                            }
+                            if (count($items) >= $itemLimit) {
+                                $s->fail('本次翻译字段过多，请缩小内容或语言范围');
+                            }
+                            $items[] = [
+                                'space_id' => $space->id,
+                                $spec['fk'] => $row->id,
+                                'field_name' => $field,
+                                'target_locale' => $locale,
+                                'source_text_snapshot' => $source,
+                                'source_hash' => $hash,
+                                'expected_target_version' => $target->row_version ?? 0,
+                                'created_at' => now(),
+                                'updated_at' => now(),
+                            ];
+                        }
                     }
                 }
+            });
+            if (!$found) {
+                $s->fail('没有可翻译的内容');
             }
             if (!$items) {
                 $s->fail('所选范围已经翻译完成，无需重复翻译');
-            }
-            if (count($items) > (int) config('cms_translation.max_job_items', 5000)) {
-                $s->fail('本次翻译字段过多，请缩小内容或语言范围');
             }
             $jobId = $db->table('cms.translation_jobs')->insertGetId([
                 'space_id' => $space->id,
