@@ -115,7 +115,9 @@ final class ConfigSnapshotWriter
             || !in_array($siteRow->status, ['enabled','disabled'], true)) $this->fail('站点归属或状态无效');
         $status = $tenantRow->status === 'enabled' && $siteRow->status === 'enabled' ? 'enabled' : 'disabled';
         $availability = $old && $old->status !== $status;
-        $domains = $this->domains($site, $old !== null && ($old->domains === [] || ($lastUnbind && count($old->domains) === 1)));
+        // First publication may precede domain binding; removing existing domains
+        // still requires the explicit last-unbind workflow.
+        $domains = $this->domains($site, $old === null || $old->domains === [] || ($lastUnbind && count($old->domains) === 1));
         if ($lastUnbind || ($bindingBrand !== null && $old && $old->domains === [] && $domains !== [] && !$emailPublication)) {
             if (!$old || $emailPublication || ($lastUnbind && (count($old->domains) !== 1 || $domains !== []))) {
                 $this->fail('域名变更与已发布快照不一致');

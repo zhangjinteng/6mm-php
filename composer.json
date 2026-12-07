@@ -61,6 +61,7 @@
             "@php tests/media_image.php",
             "@php tests/media_registry.php",
             "@php tests/tenant_customer_service.php",
+            "@php tests/business_without_domains.php",
             "@php tests/tenant_compliance.php",
             "@php tests/tenant_seo.php",
             "@php tests/tenant_features.php",

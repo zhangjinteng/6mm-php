@@ -109,8 +109,18 @@ final class BusinessConfigStore
     private function siteContext(string $tenantId, object $site): array
     {
         [$version, $target] = $this->writer()->latest((int)$tenantId, (int)$site->site_id);
-        if (!$target) $this->reject('默认站点尚未进入发布快照，请先完成站点初始化');
         $enabled = $this->businessModules()->where('site_id', $site->site_id)->where('enabled', true)->distinct()->pluck('module_code')->all();
+        // An unpublished site has no concurrency history. Stage its current source
+        // flags without writing a snapshot during customer-service preflight.
+        if (!$target) {
+            if (!in_array($site->status ?? null, ['enabled', 'disabled'], true)
+                || !trim($site->site_name ?? '') || (int) $site->entitlement_version < 1) {
+                $this->reject('站点状态、名称或授权版本无效');
+            }
+            return [0, (object) [
+                'entitlements' => $enabled, 'entitlementVersion' => (int) $site->entitlement_version,
+            ]];
+        }
         // Feature switches have a separate editor. Only enforce source/snapshot
         // agreement for business authorizations here; append publishes the complete set.
         $features = $this->table('wl_site_modules')->where('site_id', $site->site_id)->where('module_type', 'feature')->pluck('module_code')->all();

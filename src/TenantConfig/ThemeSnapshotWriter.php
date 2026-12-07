@@ -78,7 +78,8 @@ final class ThemeSnapshotWriter
             $data->config->appearance->colorPrimary = SiteBrandAssets::appearance(
                 $brandValues['template_id'], $brandValues['color_primary'])['colorPrimary'];
         } else {
-            $brand = $domains->first() ?? ($brandValues !== null ? (object)$brandValues : ($old ? SiteBrandAssets::themeBrand($old) : null));
+            $brand = $domains->first() ?? ($brandValues !== null ? (object)$brandValues : ($old
+                ? SiteBrandAssets::themeBrand($old) : (object)$this->object($siteRow->brand_draft ?? null)));
             $data = $this->payload($owner, $siteRow, $domains, $brand);
         }
         $payload = json_encode($data, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR);
