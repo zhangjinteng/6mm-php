@@ -98,10 +98,10 @@ final class HandlingFeeConfigManager
                 if ($existing['intent_hash'] !== $intent) throw new DomainException('操作编号已用于其他请求，请勿修改原请求后重试');
                 return $this->execute($existing);
             }
-            // A terminal receipt expires after seven days. Its old request must not become a new command.
-            if (!preg_match('/^fee-([0-9]{13})-[A-Za-z0-9_-]{16,44}$/D', $requestId, $match)
-                || (int) $match[1] < ($this->journal()->now() - HandlingFeeOperationStore::RETENTION_SECONDS) * 1000
-                || (int) $match[1] > ($this->journal()->now() + 300) * 1000) {
+            $now = $this->journal()->now();
+            $issuedAt = HandlingFeeOperationRetention::requestIssuedAt($requestId);
+            if ($issuedAt === null || $issuedAt <= $now - HandlingFeeOperationStore::RETENTION_SECONDS
+                || $issuedAt > $now + 300) {
                 throw new InvalidArgumentException('操作编号已过期或无效，请重新打开弹窗');
             }
             if ($this->journal()->pending($site, $agent)) throw new DomainException('当前范围有结果待确认的手续费操作，请先重试原操作');

@@ -24,7 +24,7 @@ class SymbolTagTranslations
         'pl' => ['label' => '波兰语', 'label_en' => 'Polish', 'google' => 'pl'],
         'vi' => ['label' => '越南语', 'label_en' => 'Vietnamese', 'google' => 'vi'],
         'uk' => ['label' => '乌克兰语', 'label_en' => 'Ukrainian', 'google' => 'uk'],
-        'pt-PT' => ['label' => '葡萄牙语（葡萄牙）', 'label_en' => 'Portuguese (Portugal)', 'google' => 'pt'],
+        'pt' => ['label' => '葡萄牙语（国际）', 'label_en' => 'Portuguese (International)', 'google' => 'pt'],
         'es' => ['label' => '西班牙语（国际）', 'label_en' => 'Spanish (International)', 'google' => 'es'],
         'uz' => ['label' => '乌兹别克语', 'label_en' => 'Uzbek', 'google' => 'uz'],
         'ar' => ['label' => '阿拉伯语', 'label_en' => 'Arabic', 'google' => 'ar'],

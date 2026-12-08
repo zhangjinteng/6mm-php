@@ -40,7 +40,8 @@ $rpc = static function (string $method, array $payload) use (&$remote, &$calls, 
 $manager = new HandlingFeeConfigManager($db, $rpc, operations: $journal);
 $checks = 0;
 $check = static function (bool $ok, string $why) use (&$checks): void { ++$checks; if (!$ok) throw new RuntimeException($why); };
-$input = ['request_id' => feeRequestId('request-create-0001'), 'volume_30d' => '3000', 'maker_fee_rate' => '0.0001', 'taker_fee_rate' => '0.0003'];
+$requestTime = $journal->now() + 5;
+$input = ['request_id' => feeRequestId('request-create-0001', $requestTime), 'volume_30d' => '3000', 'maker_fee_rate' => '0.0001', 'taker_fee_rate' => '0.0003'];
 $before = $scoped->query(0)->get()->toJson();
 $created = $manager->mutate(10, 20, 'create', $input, 'merchant:20');
 $check($created['level'] === 2 && bccomp($created['maker_fee_rate'], '0.0001', 18) === 0, 'Create preserves raw rates and appends a stable scoped level');
@@ -84,15 +85,20 @@ $dirty = $manager->vipPendingOperations();
 $check(count($dirty) > 0 && !isset($dirty[0]['expires_at']), 'Applied operations have no expiry before VIP recalculation');
 $manager->markVipRecalculated($dirty);
 $finished = $journal->get(10,20,$dirty[0]['id']);
-$check($finished['expires_at'] - $journal->clock === 7 * 86400, 'Full completion starts exactly seven days of retention');
+$completedAt = $journal->now();
+$callCount = count($calls);
+$journal->clock = $completedAt + HandlingFeeOperationStore::RETENTION_SECONDS;
+$check($manager->mutate(10, 20, 'create', $input) === $created && count($calls) === $callCount,
+    'A request from a client clock ahead of the server still reuses its receipt at the seven-day completion boundary');
 $originalExpiry = $finished['expires_at'];
-$journal->clock += 100;
 $manager->retry(10,20,$finished['id']);
 $check($journal->get(10,20,$finished['id'])['expires_at'] === $originalExpiry, 'Receipt reads/retries do not extend retention');
-$journal->clock = $originalExpiry + 1;
+$journal->clock = $requestTime + HandlingFeeOperationStore::RETENTION_SECONDS;
 $check($journal->get(10,20,$finished['id']) === null, 'Finished receipt expires');
 try { $manager->mutate(10,20,'create',$input); throw new LogicException('Expired request was submitted again'); }
-catch (InvalidArgumentException $e) { $check(str_contains($e->getMessage(),'过期'), 'Expired request cannot create a new command'); }
+catch (InvalidArgumentException $e) {
+    $check(str_contains($e->getMessage(), '过期') && count($calls) === $callCount, 'Expired request cannot create a new command');
+}
 $journal->clock = time();
 $scoped->ensureScope(12,22);
 $crashInput = array_replace($input,['request_id'=>feeRequestId('commit-crash')]);
@@ -124,7 +130,7 @@ $manager->retry(13,23,$oldPending['id']);
 $check($manager->listing(13,23)['pending_operation'] === null, 'Old pending command is still retryable');
 $journal->clock = time();
 $mode = 'reject';
-$rejectedInput = array_replace($input,['id'=>$retryResult['id'],'request_id'=>feeRequestId('seven-day-reject')]);
+$rejectedInput = array_replace($input,['id'=>$retryResult['id'],'request_id'=>feeRequestId('seven-day-reject', $journal->now())]);
 try { $manager->mutate(12,22,'update',$rejectedInput); } catch (DomainException $e) {}
 $rejected = $journal->byRequest(12,22,$rejectedInput['request_id']);
 $check($rejected['status'] === 'rejected' && $rejected['expires_at'] - $journal->clock === 7 * 86400,
