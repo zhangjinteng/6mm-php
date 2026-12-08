@@ -57,10 +57,13 @@ class TranslationJobs
             $items = [];
             $q->select(array_merge(['id'], $fields))->chunkById(50, function ($rows) use (
                 $s, $spec, $space, $fields, $locales, $recordLimit, $itemLimit, &$found, &$pendingRecords, &$items
-            ): void {
+            ): bool {
                 $found = true;
                 $existing = $s->translationRows($spec, (int) $space->id, $rows->pluck('id')->all());
                 foreach ($rows as $row) {
+                    if ($pendingRecords >= $recordLimit || count($items) >= $itemLimit) {
+                        return false;
+                    }
                     $pending = false;
                     foreach ($fields as $field) {
                         $source = (string) ($row->{$field} ?? '');
@@ -75,12 +78,7 @@ class TranslationJobs
                             }
                             if (!$pending) {
                                 $pending = true;
-                                if (++$pendingRecords > $recordLimit) {
-                                    $s->fail('待翻译内容超过 ' . $recordLimit . ' 条，请使用搜索缩小范围');
-                                }
-                            }
-                            if (count($items) >= $itemLimit) {
-                                $s->fail('本次翻译字段过多，请缩小内容或语言范围');
+                                ++$pendingRecords;
                             }
                             $items[] = [
                                 'space_id' => $space->id,
@@ -93,9 +91,13 @@ class TranslationJobs
                                 'created_at' => now(),
                                 'updated_at' => now(),
                             ];
+                            if (count($items) >= $itemLimit) {
+                                return false;
+                            }
                         }
                     }
                 }
+                return $pendingRecords < $recordLimit;
             });
             if (!$found) {
                 $s->fail('没有可翻译的内容');
