@@ -15,7 +15,7 @@ final class TranslationSettingsInput
             'space_revision' => 'required|integer|min:0'];
         return $test ? $rules : $rules + [
             'is_enabled' => 'required|boolean',
-            'target_locales' => 'present|array|max:19',
+            'target_locales' => 'present|array|max:'.(count(TranslationCatalog::LOCALES) - 1),
             'target_locales.*' => ['required', 'string', 'distinct', Rule::in(array_keys(TranslationCatalog::LOCALES))],
             'concurrency_limit' => 'required|integer|between:1,20',
             'request_timeout_seconds' => 'required|integer|between:1,120',

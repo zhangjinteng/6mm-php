@@ -42,7 +42,8 @@ final class TranslationSettingsStore
 
     public function targets(?object $row, array $fallback = []): array
     {
-        return $row && ($row->target_locales ?? null) !== null ? self::locales($row->target_locales) : $fallback;
+        $targets = $row && ($row->target_locales ?? null) !== null ? self::locales($row->target_locales) : $fallback;
+        return array_values(array_intersect($targets, array_keys(TranslationCatalog::LOCALES)));
     }
 
     public function settings(#[\SensitiveParameter] ?object $row, string $identity, string $scope, string $source = 'zh-CN', array $targets = []): array

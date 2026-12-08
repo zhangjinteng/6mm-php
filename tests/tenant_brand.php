@@ -134,7 +134,7 @@ $brandInput = static function (array $extra = []) use ($store): array {
         'expected_revision' => $site['revision'], 'expected_brand_revision' => $site['brand_revision'],
         'domains' => $site['domains'], 'template_id' => $site['template_id'], 'logo_url' => $site['logo_url'], 'favicon_url' => $site['favicon_url']], $extra);
 };
-$brand = $brandInput(['template_id' => 'template-2', 'logo_text' => '  Example  ', 'logo_url' => 'https://cdn.example/logo.png', 'favicon_url' => 'https://cdn.example/icon.webp']);
+$brand = $brandInput(['template_id' => 'template-2', 'logo_text' => '  Example  ', 'logo_url' => 'https://cdn.example/logo.png', 'logo_dark_url' => 'https://cdn.example/dark.png', 'favicon_url' => 'https://cdn.example/icon.webp']);
 $savedBrand = $store->save($brand, 7, $audit, 'white_label');
 $check($savedBrand['changed'] && $savedBrand['brand_revision'] !== $brand['expected_brand_revision']);
 $publishedBrand = fn () => json_decode($db->table('wl_site_config_themes')->where('site_id',10)->orderByDesc('config_version')->value('payload'), true)['config']['brand'];
@@ -146,7 +146,7 @@ $check($db->table('wl_site_domains')->where('site_id', 20)->value('template_id')
 try { $store->save($brand, 7, $audit); throw new RuntimeException('Stale branding accepted'); }
 catch (DomainConfigException $e) { $check(str_contains($e->getMessage(), '标识已变化')); }
 $check(!$store->save($brandInput(), 7, $audit)['changed']);
-foreach (['template_id' => 'custom', 'logo_url' => 'javascript:alert(1)', 'favicon_url' => 'http://unsafe.example/icon.png'] as $field => $value) {
+foreach (['template_id' => 'custom', 'logo_url' => 'javascript:alert(1)', 'logo_dark_url'=>'http://unsafe.example/dark.png', 'favicon_url' => 'http://unsafe.example/icon.png'] as $field => $value) {
     try { $store->save($brandInput([$field => $value]), 7, $audit); throw new RuntimeException('Invalid brand asset accepted'); }
     catch (DomainConfigException $e) { $check(true); }
 }
@@ -162,6 +162,9 @@ $store->save($brandInput(['template_id'=>'template-2']), 7, $audit);
 $oldClient = $brandInput(['domains' => [['domain' => 'replacement.example', 'is_primary' => true]]]);
 foreach (['expected_brand_revision', ...\SixMm\Shared\TenantBrand\SiteBrandAssets::FIELDS] as $key) unset($oldClient[$key]);
 $store->save($oldClient, 7, $audit);
+$check($publishedBrand()['logoDarkUrl'] === 'https://cdn.example/dark.png');
+$store->save($brandInput(['logo_dark_url'=>null]), 7, $audit);
+$check(!isset($publishedBrand()['logoDarkUrl']) && $publishedBrand()['logoUrl'] === 'https://cdn.example/logo.png');
 $check($publishedBrand()['logoText'] === 'Example');
 $store->save($brandInput(['logo_text'=>'   ']), 7, $audit);
 $check(!array_key_exists('logoText', $publishedBrand()) && $publishedBrand()['logoUrl'] === 'https://cdn.example/logo.png');
