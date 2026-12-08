@@ -72,6 +72,8 @@ final class ThemeSnapshotWriter
             $data = $old;
             $data->config->templateId = $brandValues['template_id'];
             $data->config->brand->logoUrl = $brandValues['logo_url'];
+            if (($brandValues['logo_dark_url'] ?? null) !== null) $data->config->brand->logoDarkUrl = $brandValues['logo_dark_url'];
+            else unset($data->config->brand->logoDarkUrl);
             $data->config->brand->faviconUrl = $brandValues['favicon_url'];
             if ($brandValues['logo_text'] === null) unset($data->config->brand->logoText);
             else $data->config->brand->logoText = $brandValues['logo_text'];
@@ -152,6 +154,7 @@ final class ThemeSnapshotWriter
             'access'=>['siteAvailability'=>$tenant->status === 'enabled' && $site->status === 'enabled' ? 'active' : 'inactive',
                 'modules'=>['contract'=>$flag('contract','business')?'enabled':'disabled','prediction'=>$flag('seconds','business')?'enabled':'disabled']],
             'config'=>['templateId'=>$template,'brand'=>['logoUrl'=>$this->nullable($brand?->logo_url ?? null),'faviconUrl'=>$this->nullable($brand?->favicon_url ?? null),
+                ...(($brand->logo_dark_url ?? null) !== null ? ['logoDarkUrl'=>$brand->logo_dark_url] : []),
                 ...(($brand->logo_text ?? null) !== null ? ['logoText'=>$brand->logo_text] : [])],
                 'appearance'=>\SixMm\Shared\TenantBrand\SiteBrandAssets::appearance($template, $brand?->color_primary ?? null),
                 'seo'=>['indexingRequested'=>(bool)($seo?->indexing_enabled ?? false),'homeByLocale'=>(object)$home,

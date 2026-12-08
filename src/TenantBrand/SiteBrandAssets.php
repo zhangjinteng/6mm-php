@@ -10,7 +10,7 @@ use SixMm\Shared\Media\MediaRegistry;
 /** Site-wide identity, mirrored on every access domain (including newly added domains). */
 final class SiteBrandAssets
 {
-    public const FIELDS = ['template_id', 'logo_url', 'favicon_url', 'color_primary', 'logo_text'];
+    public const FIELDS = ['template_id', 'logo_url', 'logo_dark_url', 'favicon_url', 'color_primary', 'logo_text'];
     public const DEFAULT_TEMPLATE_ID = 'template-1';
     public const TEMPLATE_COLORS = ['template-1' => '#FFB13F', 'template-2' => '#B7F214', '6mm' => '#0ACCAA'];
 
@@ -62,6 +62,7 @@ final class SiteBrandAssets
         $default = self::appearance($config->templateId ?? null, null)['colorPrimary'];
         $color = $config->appearance->colorPrimary ?? null;
         return (object)['template_id'=>$config->templateId ?? null, 'logo_url'=>$config->brand->logoUrl ?? null,
+            'logo_dark_url'=>$config->brand->logoDarkUrl ?? null,
             'favicon_url'=>$config->brand->faviconUrl ?? null, 'logo_text'=>$config->brand->logoText ?? null,
             'color_primary'=>$color === $default ? null : $color];
     }
@@ -73,6 +74,7 @@ final class SiteBrandAssets
             'logo_text' => 'sometimes|nullable|string|max:64',
             'color_primary' => ['sometimes', 'nullable', 'string', 'regex:/^#[0-9a-fA-F]{6}$/D'],
             'logo_url' => ['sometimes', 'nullable', 'string', 'max:2048', 'url', 'regex:~^https://[^/@?#\\s]+(?:[/?#][^\\s]*)?$~iD'],
+            'logo_dark_url' => ['sometimes', 'nullable', 'string', 'max:2048', 'url', 'regex:~^https://[^/@?#\\s]+(?:[/?#][^\\s]*)?$~iD'],
             'favicon_url' => ['sometimes', 'nullable', 'string', 'max:2048', 'url', 'regex:~^https://[^/@?#\\s]+(?:[/?#][^\\s]*)?$~iD']];
     }
 
@@ -102,7 +104,7 @@ final class SiteBrandAssets
             throw new DomainConfigException('不支持的站点模板');
         }
         $templateSelection?->assertChangeAllowed($before['template_id'], $values['template_id']);
-        foreach (['logo_url', 'favicon_url'] as $key) {
+        foreach (['logo_url', 'logo_dark_url', 'favicon_url'] as $key) {
             $url = $values[$key];
             if ($url !== null && (!is_string($url) || strlen($url) > 2048 || !filter_var($url, FILTER_VALIDATE_URL)
                 || !preg_match('~^https://[^/@?#\s]+(?:[/?#][^\s]*)?$~iD', $url))) {
@@ -140,7 +142,7 @@ final class SiteBrandAssets
     {
         if ($this->db->getDriverName() !== 'pgsql') return;
         $media = new MediaRegistry();
-        foreach (['logo_url', 'favicon_url'] as $field) {
+        foreach (['logo_url', 'logo_dark_url', 'favicon_url'] as $field) {
             if (array_key_exists($field, $before) && $values[$field] === $before[$field]) continue;
             $media->checkMediaReferences('platform_admin', 'white_label', $tenantId, 'brand', 'site', $siteId,
                 $field, $state, $media->idsForUrl($values[$field], $field));
