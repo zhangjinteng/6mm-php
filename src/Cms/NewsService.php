@@ -139,7 +139,7 @@ class NewsService
         ];
     }
 
-    public function listing(string $kind, array $input): array
+    public function listing(string $kind, array $input, bool $recentFirst = false): array
     {
         $table = $this->table($kind);
         $p = Validator::make($input, [
@@ -198,6 +198,16 @@ class NewsService
         } else {
             $query->select(['id', 'space_id', 'code', 'category_id', 'title', 'sort_order', 'publish_status',
                 'is_enabled', 'published_at', 'scheduled_at', 'created_by_type', 'created_by_id', 'updated_by_name', 'updated_at', 'row_version']);
+        }
+        if ($recentFirst) {
+            if ($kind === 'categories') {
+                // The admin tree renders roots first. A matching child's edit lifts its parent group.
+                $query->orderByRaw('CASE WHEN parent_id IS NULL
+                    THEN MAX(updated_at) OVER (PARTITION BY COALESCE(parent_id, id))
+                    ELSE updated_at END DESC');
+            } else {
+                $query->orderByDesc('updated_at');
+            }
         }
         return [
             'lists' => $query->orderBy('sort_order')->orderBy('id')
