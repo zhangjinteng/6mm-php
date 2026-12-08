@@ -65,19 +65,21 @@ $denied(fn ()=>$platform->publish(array_replace($input($platform, ['contract'=>t
 $denied(fn ()=>$platform->publish(array_replace($input($platform, ['contract'=>true]), ['expected_config_version'=>'8']), 7));
 $check(!$latest() && $calls === 0 && $contractCalls === 0, 'Rejected requests have no side effects');
 
-// Failure rolls back the first snapshot, grant, policy, template and theme together.
+// Local publication rolls back together; the confirmed remote binding remains
+// durable so a retry never provisions the account twice.
 $db->statement("CREATE TRIGGER deny_theme BEFORE INSERT ON wl_site_config_themes BEGIN SELECT RAISE(ABORT,'fixture failure'); END");
 try { $platform->publish($input($platform, ['customer_service'=>true]), 7); throw new RuntimeException('Expected failure'); }
 catch (\Illuminate\Database\QueryException $e) {}
-$check(!$latest() && !$db->table('wl_channel_configs')->exists(), 'Grant and snapshot rolled back');
+$config = json_decode($db->table('wl_channel_configs')->value('customer_service'),true);
+$check(!$latest() && !($config['platform_authorized'] ?? false) && $config['operation']['status']==='confirmed', 'Grant and snapshot rolled back, confirmed remote result retained');
 $check(!$db->table('wl_site_auth_policies')->exists() && !$db->table('wl_site_email_templates')->exists(), 'Initialization rolled back');
-$check($db->table('wl_site_config_publications')->count() === 1 && $calls === 0, 'No publication or HTTP after failure');
+$check($db->table('wl_site_config_publications')->count() === 1 && $calls === 1 && $config['status']==='bound', 'No publication after failure, remote account bound once');
 $db->statement('DROP TRIGGER deny_theme');
 
 $grant = $input($platform, ['customer_service'=>true]);
 $platform->publish($grant, 7);
 $check($platform->detail(['tenant_id'=>'1'])['platform_authorized'], 'Platform grant saved without domain');
-$check(!$whiteLabel->detail(['tenant_id'=>'1'])['modules']['customer_service'] && $calls === 0, 'Grant keeps initial white-label preference off');
+$check(!$whiteLabel->detail(['tenant_id'=>'1'])['modules']['customer_service'] && $calls === 1, 'Grant keeps initial white-label preference off and reuses confirmed account');
 foreach ([10, 11] as $site) {
     $row = $latest($site); $payload = json_decode($row->payload, true);
     $check($payload['domains'] === [], 'Empty domains must be a JSON array');
@@ -103,7 +105,7 @@ $version = $latest()->config_version;
 $check(!$platform->publish($input($platform, ['contract'=>true]), 7)['changed'], 'No-op does not publish');
 $check($version === $latest()->config_version, 'No-op retains version');
 $whiteLabel->publish($input($whiteLabel, ['customer_service'=>true]), 7);
-$check($calls === 1 && $whiteLabel->detail(['tenant_id'=>'1'])['modules']['customer_service'], 'White-label provisioning works without domains');
+$check($calls === 2 && $whiteLabel->detail(['tenant_id'=>'1'])['modules']['customer_service'], 'White-label activation works without domains');
 $check(json_decode($latest(11)->payload, true)['entitlements'] === ['customer_service'], 'Secondary site synchronized');
 
 $writer = new ConfigSnapshotWriter($db->table(...), static function (string $message): never {

@@ -93,6 +93,9 @@ final class CustomerLifecycleService
             // Lazy initialization: a legacy running module is the only reliable old preference.
             $preference = $platform ? ($config['white_label_enabled'] ?? $current) === true : $requested;
             $enabled = $platform ? $requested && $preference : $requested;
+            // A platform grant provisions/resumes the account even when the
+            // white label's local switch is off. Local visibility is independent.
+            $remoteEnabled = $platform ? $requested : $enabled;
             if ($this->host->actorType === 'white_label' && ($config['platform_authorized'] ?? false) !== true) {
                 $this->reject('总后台尚未授权6MM客服');
             }
@@ -100,12 +103,13 @@ final class CustomerLifecycleService
             $old = $config['operation'] ?? null;
             $unresolved = $old && in_array($old['status'], ['inflight', 'pending', 'confirmed'], true);
             if ($unresolved) {
-                if ($this->host->actorType === 'white_label' && ($old['actor_type'] ?? null) === 'platform') {
-                    $this->reject('总后台客服操作待核验，请联系总后台');
+                if (isset($old['actor_type']) && $old['actor_type'] !== $this->host->actorType) {
+                    $this->reject('客服操作待核验，请由原操作方完成后重试');
                 }
                 if (($old['requested_enabled'] ?? $old['enabled']) !== $requested) $this->reject('上次客服操作待核验，请先完成原操作，不能反向切换');
-                $enabled = $old['enabled']; // Retry the recorded remote action, including pre-upgrade operations.
-                if (!$enabled && isset($old['payload']) && !$this->bindingMatches($config, $old['payload'])) {
+                $enabled = $old['enabled'];
+                $remoteEnabled = $old['remote_enabled'] ?? $old['enabled']; // Preserve pre-upgrade remote intents.
+                if (!$remoteEnabled && isset($old['payload']) && !$this->bindingMatches($config, $old['payload'])) {
                     $this->reject('本地客服绑定已变化，不能重试旧的关闭操作');
                 }
                 if ($old['status'] === 'confirmed') return ['op' => $old, 'confirmed' => true];
@@ -117,23 +121,27 @@ final class CustomerLifecycleService
             $actor = $unresolved ? ($old['actor_type'] ?? $this->host->actorType) : $this->host->actorType;
             $op = ['id' => $unresolved ? $old['id'] : (string) Str::uuid(), 'attempt_id' => $attemptId,
                 'actor_type' => $actor,
-                'enabled' => $enabled, 'requested_enabled' => $requested,
+                'enabled' => $enabled, 'remote_enabled' => $remoteEnabled, 'requested_enabled' => $requested,
                 'white_label_enabled' => $unresolved
                     ? ($old['white_label_enabled'] ?? ($old['enabled'] || ($actor === 'platform' && $current))) : $preference];
-            // No remote call for a grant/revoke that keeps service off. If a legacy
-            // binding may still be active remotely, confirm suspension before success.
-            if (!$unresolved && !$current && !$enabled && (($requested && ($config['remote_status'] ?? '') === 'suspended')
-                || (($config['remote_status'] ?? '') !== 'active' && ($config['status'] ?? '') !== 'bound'))) {
+            // White-label close only publishes local flags; preserve the binding
+            // and remote status. A platform revoke must still suspend a bound
+            // account even if the white label has already hidden its widget.
+            // An expired legacy white-label close claim is completed locally,
+            // without sending another remote close request.
+            if ((!$platform && !$requested)
+                || (!$unresolved && !$current && !$remoteEnabled
+                    && ($config['remote_status'] ?? '') !== 'active' && ($config['status'] ?? '') !== 'bound')) {
                 $config['operation'] = $op + ['status'=>'confirmed', 'attempts'=>0];
                 $this->persist($id, $row, $config, $operatorId);
                 return ['result'=>$publish($op['id'], false)];
             }
             $this->host->assertReady();
-            if (!$unresolved && $enabled && !(new CustomerService($this->host))->bound($id)) {
+            if (!$unresolved && $remoteEnabled && !(new CustomerService($this->host))->bound($id)) {
                 $this->host->assertCanProvision();
             }
             if ($unresolved) $payload = $old['payload'];
-            elseif ($enabled) {
+            elseif ($remoteEnabled) {
                 $name = trim($tenant->tenant_name);
                 $defaults = $config['requested'] ?? [];
                 $payload = ['merchantId' => $config['merchant_id'] ?? '6mm_wl_'.$id, 'name' => $name,
@@ -163,6 +171,7 @@ final class CustomerLifecycleService
         if (isset($prepared['result'])) return $prepared['result'];
         $op = $prepared['op'];
         $enabled = $op['enabled'];
+        $remoteEnabled = $op['remote_enabled'] ?? $enabled;
         if (!$prepared['confirmed']) {
             $status = 'pending'; $message = '客服结果待核验，请稍后重试原操作'; $binding = null; $deleted = false;
             $retryAfter = min(60, 2 ** $op['attempts']);
@@ -182,12 +191,12 @@ final class CustomerLifecycleService
                             && is_string($data['deletedAt'] ?? null) && trim($data['deletedAt']) !== '') {
                             $status = 'confirmed'; $deleted = true;
                         }
-                    } elseif ($enabled && is_bool($data['created'] ?? null) && $this->validTenantId($data['tenantId'] ?? null)
+                    } elseif ($remoteEnabled && is_bool($data['created'] ?? null) && $this->validTenantId($data['tenantId'] ?? null)
                         && is_string($data['appKey'] ?? null) && trim($data['appKey']) !== '' && strlen($data['appKey']) <= 4096) {
                         $status = 'confirmed';
                         $binding = ['status' => 'bound', 'tenant_id' => (string) $data['tenantId'],
                             'appKey' => $data['appKey'], 'created' => $data['created'], 'requested' => $op['payload']];
-                    } elseif (!$enabled && ($data['status'] ?? '') === 'suspended' && is_bool($data['changed'] ?? null)
+                    } elseif (!$remoteEnabled && ($data['status'] ?? '') === 'suspended' && is_bool($data['changed'] ?? null)
                         && ($data['merchantId'] ?? null) === $op['payload']['merchantId']
                         && $this->validTenantId($data['tenantId'] ?? null) && (string) $data['tenantId'] === (string) $op['payload']['tenantId']) {
                         $status = 'confirmed';
@@ -220,7 +229,7 @@ final class CustomerLifecycleService
                 $config['operation']['message'] = $status === 'confirmed' ? '远程已确认，等待本地发布' : $message;
                 $config['operation']['retry_after'] = \Carbon\CarbonImmutable::now()->timestamp + $retryAfter;
                 if ($deleted) $config['operation']['workspace_deleted'] = true;
-                elseif ($status === 'confirmed') $config['remote_status'] = $op['enabled'] ? 'active' : 'suspended';
+                elseif ($status === 'confirmed') $config['remote_status'] = ($op['remote_enabled'] ?? $op['enabled']) ? 'active' : 'suspended';
                 $this->persist($id, $row, $config, $operatorId);
             }, 3);
             if ($status !== 'confirmed') $this->reject($message);
@@ -240,7 +249,7 @@ final class CustomerLifecycleService
         $request = fn () => $this->host->http->asJson()->acceptJson()->withHeaders(['X-Api-Key'=>trim($this->host->apiKey)])
             ->timeout(20)->withOptions(['connect_timeout'=>5, 'allow_redirects'=>false]);
         $payload = $op['payload'];
-        if ($op['enabled']) return [$request()->post(CustomerService::ENDPOINT, $payload + ['adminPassword'=>'12345678']), false];
+        if ($op['remote_enabled'] ?? $op['enabled']) return [$request()->post(CustomerService::ENDPOINT, $payload + ['adminPassword'=>'12345678']), false];
         $response = $request()->get(CustomerService::ENDPOINT.'/'.rawurlencode($payload['merchantId']));
         $body = json_decode($response->body(), true, 512, JSON_BIGINT_AS_STRING);
         $data = $body['data'] ?? null;
@@ -271,7 +280,7 @@ final class CustomerLifecycleService
             $this->reject('客服操作尚未确认，不能发布');
         }
         $op = $config['operation'];
-        if (!$op['enabled'] && isset($op['payload']) && !$this->bindingMatches($config, $op['payload'])) {
+        if (!($op['remote_enabled'] ?? $op['enabled']) && isset($op['payload']) && !$this->bindingMatches($config, $op['payload'])) {
             $this->reject('本地客服绑定已变化，不能发布旧的关闭操作');
         }
         if ($op['workspace_deleted'] ?? false) {

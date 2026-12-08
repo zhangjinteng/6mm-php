@@ -70,14 +70,51 @@ try { $switch($store, true); throw new RuntimeException('White label granted its
 catch (\Illuminate\Validation\ValidationException $e) { $check($calls === 0 && !$db->table('wl_channel_configs')->exists()); }
 $platform = new BusinessConfigStore(new CustomerServiceContext($db, $http, $context->validator, null, 'private-api', 'fingerprint', 7,
     'platform', static function (array $change) use (&$audits): void { $audits[] = $change; }, static fn()=>true, static fn()=>true));
+// First authorization needs provisioning permission and a configured remote API.
+foreach ([[false, 'private-api'], [true, '']] as [$canProvision, $apiKey]) {
+    $restricted = new BusinessConfigStore(new CustomerServiceContext($db, $http, $context->validator, null, $apiKey, 'fingerprint', 7,
+        'platform', static function (): void {}, static fn()=>$canProvision, static fn()=>true));
+    try { $switch($restricted, true); throw new RuntimeException('Invalid first authorization accepted'); }
+    catch (\Illuminate\Validation\ValidationException $e) { $check($calls===0 && !$db->table('wl_channel_configs')->exists()); }
+}
+$timeoutHttp = new Http();
+$timeoutHttp->fake(fn () => throw new \Illuminate\Http\Client\ConnectionException('fixture timeout'));
+$timedOutPlatform = new BusinessConfigStore(new CustomerServiceContext($db, $timeoutHttp, $context->validator, null, 'private-api', 'fingerprint', 7,
+    'platform', static function (): void {}, static fn()=>true, static fn()=>true));
+try { $switch($timedOutPlatform, true); throw new RuntimeException('Timed out authorization accepted'); }
+catch (\Illuminate\Validation\ValidationException $e) {
+    $pending = json_decode($db->table('wl_channel_configs')->value('customer_service'),true);
+    $check($pending['operation']['status']==='pending' && $pending['operation']['remote_enabled'] && !$pending['operation']['enabled']);
+    $check(!$platform->detail(['tenant_id'=>'1'])['platform_authorized'] && !(new CustomerService($context))->bound('1'));
+}
+try { $switch($platform, true); throw new RuntimeException('Retry cooldown ignored'); }
+catch (\Illuminate\Validation\ValidationException $e) { $check($calls===0); }
+\Carbon\CarbonImmutable::setTestNow(\Carbon\CarbonImmutable::now()->addSeconds(60));
+// The remote account can be ready while the local authorization publication fails.
+// Retrying must publish the confirmed result without creating the account again.
+$db->statement("CREATE TRIGGER deny_grant BEFORE INSERT ON wl_site_config_themes BEGIN SELECT RAISE(ABORT,'fixture grant failure'); END");
+try { $switch($platform, true); throw new RuntimeException('Grant publication failure ignored'); }
+catch (\Illuminate\Database\QueryException $e) {
+    $confirmedGrant = json_decode($db->table('wl_channel_configs')->value('customer_service'),true);
+    $check($calls===1 && $confirmedGrant['operation']['status']==='confirmed' && $confirmedGrant['remote_status']==='active');
+    $check($confirmedGrant['requested']===$pending['operation']['payload']);
+    $check(!$platform->detail(['tenant_id'=>'1'])['platform_authorized']);
+}
+$db->statement('DROP TRIGGER deny_grant');
 $result = $switch($platform, true);
+\Carbon\CarbonImmutable::setTestNow();
 $check($result['detail']['platform_authorized']);
-$check($calls === 0 && !$store->detail(['tenant_id'=>'1'])['modules']['customer_service']);
+$check($calls === 1 && !$store->detail(['tenant_id'=>'1'])['modules']['customer_service']);
+$check((new CustomerService($context))->bound('1'));
+foreach ([10,11] as $siteId) {
+    $theme = json_decode($db->table('wl_site_config_themes')->where('site_id',$siteId)->orderByDesc('config_version')->value('payload'),true);
+    $check($theme['config']['channels']['support'] === ['provider'=>null,'publicWidgetId'=>null]);
+}
 $pref = static fn () => json_decode($db->table('wl_channel_configs')->where('tenant_id',1)->value('customer_service'),true)['white_label_enabled'];
 $check($pref() === false);
 $audits = [];
 $result = $switch($store, true);
-$check($result['detail']['modules']['customer_service'] && $calls === 1);
+$check($result['detail']['modules']['customer_service'] && $calls === 2);
 $check($db->table('wl_site_modules')->where('module_code', 'customer_service')->count() === 2);
 $check(!$db->table('wl_site_modules')->where('site_id', 20)->where('module_code', 'customer_service')->exists());
 $check($db->table('wl_channel_configs')->value('updated_by') === 7 && $pref() === true);
@@ -112,14 +149,39 @@ foreach ([null, '', [], str_repeat('x',4097)] as $bad) {
 $mixed = $context->normalizeBinding($legacy + ['appKey'=>'private-preferred']);
 $check($mixed['appKey'] === 'private-preferred' && !isset($mixed['app_key_encrypted']));
 try { $store->toggleCustomer(['tenant_id' => '1', 'site_id' => '10', 'expected_entitlement_version' => '3', 'expected_config_version' => '8', 'enabled' => true], 7); throw new RuntimeException('Stale write accepted'); }
-catch (\Illuminate\Validation\ValidationException $e) { $check($calls === 1); }
+catch (\Illuminate\Validation\ValidationException $e) { $check($calls === 2); }
 try { $context->assertActor(8); throw new RuntimeException('Actor mismatch accepted'); }
 catch (\InvalidArgumentException $e) { $check(true); }
-$check(!$switch($store, false)['detail']['modules']['customer_service']);
+// Closing a white label is local-only, even when the remote API is unavailable.
+$offlineCalls = 0;
+$offlineHttp = new Http(); $offlineHttp->fake(function () use (&$offlineCalls) { ++$offlineCalls; throw new RuntimeException('Local close made an HTTP request'); });
+$offlineStore = new BusinessConfigStore(new CustomerServiceContext($db, $offlineHttp, $context->validator, null, '', 'fingerprint', 7,
+    'white_label', static function (): void {}, static fn()=>true, static fn()=>true));
+$beforeClose = json_decode($db->table('wl_channel_configs')->value('customer_service'),true);
+$check(!$switch($offlineStore, false)['detail']['modules']['customer_service']);
+$check($offlineCalls===0);
+$afterClose = json_decode($db->table('wl_channel_configs')->value('customer_service'),true);
+foreach (['appKey','tenant_id','merchant_id','remote_status','platform_authorized'] as $field) $check($afterClose[$field]===$beforeClose[$field]);
+$check($calls===2 && $lookups===0 && !$pref());
+foreach ([10,11] as $siteId) {
+    $theme = json_decode($db->table('wl_site_config_themes')->where('site_id',$siteId)->orderByDesc('config_version')->value('payload'),true);
+    $check($theme['config']['channels']['support'] === ['provider'=>null,'publicWidgetId'=>null]);
+}
+// Upgrade a historical pending white-label close without replaying remote /close.
+$legacyClose = $afterClose;
+$legacyClose['operation'] = ['id'=>'legacy-close', 'actor_type'=>'white_label', 'status'=>'pending',
+    'enabled'=>false, 'requested_enabled'=>false, 'white_label_enabled'=>false, 'attempts'=>1, 'retry_after'=>0,
+    'payload'=>['merchantId'=>'6mm_wl_1','tenantId'=>123]];
+$db->table('wl_channel_configs')->where('tenant_id',1)->update(['customer_service'=>json_encode($legacyClose)]);
+$switch($offlineStore, false);
+$check($offlineCalls===0);
+$check((new CustomerService($context))->bound('1') && $calls===2 && $lookups===0);
 $check($platform->detail(['tenant_id'=>'1'])['modules']['customer_service'] && $platform->listing([])['lists'][0]['modules']['customer_service']);
 $check(!$switch($platform, false)['detail']['platform_authorized'] && $pref() === false);
+$suspended = json_decode($db->table('wl_channel_configs')->value('customer_service'),true);
+$check($calls===3 && $lookups===1 && $suspended['remote_status']==='suspended' && $suspended['appKey']==='private-binding');
 $check($switch($platform, true)['detail']['platform_authorized'] && $pref() === false);
-$check(!$store->detail(['tenant_id'=>'1'])['modules']['customer_service'] && $calls === 3 && $lookups === 2);
+$check(!$store->detail(['tenant_id'=>'1'])['modules']['customer_service'] && $calls === 4 && $lookups === 1);
 $check($switch($store, true)['detail']['platform_authorized']);
 // A legacy active tenant has no remembered choice until the next click.
 $legacyActive = json_decode($db->table('wl_channel_configs')->where('tenant_id',1)->value('customer_service'),true);
@@ -132,8 +194,8 @@ foreach ([10,11] as $id) {
     $check(json_decode($payload,true)['entitlements'] === ['contract']);
 }
 try { $switch($store, true); throw new RuntimeException('Revoked tenant reopened service'); }
-catch (\Illuminate\Validation\ValidationException $e) { $check($calls === 5); }
-$check($switch($platform,true)['detail']['platform_authorized'] && $calls === 6);
+catch (\Illuminate\Validation\ValidationException $e) { $check($calls === 6); }
+$check($switch($platform,true)['detail']['platform_authorized'] && $calls === 7);
 foreach ([10,11] as $id) {
     $theme = json_decode($db->table('wl_site_config_themes')->where('site_id',$id)->orderByDesc('config_version')->value('payload'),true);
     $check($theme['config']['channels']['support'] === ['provider'=>'6mm','publicWidgetId'=>'private-binding']);
@@ -145,7 +207,7 @@ foreach ([[200,['tenantId'=>456]], [200,['merchantId'=>'other']], [200,['status'
     $workspace = array_replace($deleted,$override);
     try { $switch($platform,false); throw new RuntimeException('Unverified deletion accepted'); }
     catch (\Illuminate\Validation\ValidationException $e) {
-        $check($calls === 6 && $binding()['tenant_id']==='123' && $pref() && $store->detail(['tenant_id'=>'1'])['modules']['customer_service']);
+        $check($calls === 7 && $binding()['tenant_id']==='123' && $pref() && $store->detail(['tenant_id'=>'1'])['modules']['customer_service']);
     }
     // Independent fixtures: discard only the preceding simulated operation.
     $record=$binding(); unset($record['operation']);
@@ -165,18 +227,18 @@ catch (\Illuminate\Validation\ValidationException $e) { $check($binding()['appKe
 $db->table('wl_channel_configs')->where('tenant_id',1)->update(['customer_service'=>json_encode($confirmed)]);
 $switch($platform,false);
 $check($lookups===$lookupsBeforeRetry);
-$check($calls===6 && !$binding()['platform_authorized'] && $pref() && !isset($binding()['tenant_id']) && !isset($binding()['appKey']));
+$check($calls===7 && !$binding()['platform_authorized'] && $pref() && !isset($binding()['tenant_id']) && !isset($binding()['appKey']));
 $check($binding()['merchant_id']==='6mm_wl_1' && $binding()['remote_status']==='deleted');
 foreach ([10,11] as $id) {
     $theme=json_decode($db->table('wl_site_config_themes')->where('site_id',$id)->orderByDesc('config_version')->value('payload'),true);
     $check($theme['config']['channels']['support'] === ['provider'=>null,'publicWidgetId'=>null]);
 }
 $switch($platform,true);
-$check($calls===7 && $binding()['status']==='bound');
+$check($calls===8 && $binding()['status']==='bound');
 $switch($store,false);
-$check($calls===7 && $binding()['platform_authorized'] && !$pref() && !isset($binding()['appKey']) && !isset($binding()['tenant_id']));
+$check($calls===8 && $binding()['platform_authorized'] && !$pref() && $binding()['appKey']==='private-binding' && $binding()['tenant_id']==='123');
 $switch($platform,false);
 $db->table('wl_sites')->insert(['site_id'=>12,'tenant_id'=>1]);
 try { $switch($platform, true); throw new RuntimeException('Unpublished secondary accepted'); }
-catch (\Illuminate\Validation\ValidationException $e) { $check($calls === 7 && !$platform->detail(['tenant_id'=>'1'])['platform_authorized']); }
+catch (\Illuminate\Validation\ValidationException $e) { $check($calls === 8 && !$platform->detail(['tenant_id'=>'1'])['platform_authorized']); }
 echo "Tenant customer service: {$checks} checks passed\n";
