@@ -7,37 +7,37 @@ namespace SixMm\Shared\Cms;
 final class HelpCategoryImages
 {
     public const PRESETS = [
-        'https://static.6mm.com/media/upload_files/cf42a15822514f6cabb185a5f00a74f2.png' => [
-            'name' => '账户与安全', 'width' => 60, 'height' => 60, 'size_bytes' => 1292,
-            'sha256' => 'a3aaedd6cc89ebf23c360719e31c09584d0bede6d506eef42d63e315c4760a11',
+        'https://static.6mm.com/media/upload_files/3d565483f878a91e131e7321452f1eec.png' => [
+            'name' => '账户与安全', 'width' => 60, 'height' => 60, 'size_bytes' => 7931,
+            'sha256' => '78e2262da4b2169d2a617a1363da14c82c34f85f5553260cb1b164bd83b9db16',
         ],
-        'https://static.6mm.com/media/upload_files/bdb2bc1b67a065eacd5136a49b860d51.png' => [
-            'name' => '身份认证（KYC）', 'width' => 60, 'height' => 60, 'size_bytes' => 1222,
-            'sha256' => 'd15d631c6156c7cc759320ecd6a1a395e3efb57e2f83729d5e3cefc685452dd5',
+        'https://static.6mm.com/media/upload_files/6d465b1debe2f8f64d14ae6541737c67.png' => [
+            'name' => '身份认证（KYC）', 'width' => 60, 'height' => 60, 'size_bytes' => 7807,
+            'sha256' => '3d12fade71e030e21c3dc6d120d495932699f95540a07bd796a943070a3ba6c0',
         ],
-        'https://static.6mm.com/media/upload_files/5f4717e7198c1ba05587977a711192e7.png' => [
-            'name' => '加密货币充值&提币', 'width' => 60, 'height' => 60, 'size_bytes' => 1152,
-            'sha256' => 'd318856b1da69f058371b7cdb03810c059f7e577391564b61054fd516bbd595f',
+        'https://static.6mm.com/media/upload_files/8d0e7fbf2870c45397e42c980a235a86.png' => [
+            'name' => '加密货币充值&提币', 'width' => 60, 'height' => 60, 'size_bytes' => 6397,
+            'sha256' => 'c3c85f885145f9679d8fa7f76fb96749f94300d472781abd22aea6105a071ab0',
         ],
-        'https://static.6mm.com/media/upload_files/aab2abccc5d444b3e43d4a0eef955c7a.png' => [
-            'name' => '买卖数字资产', 'width' => 60, 'height' => 60, 'size_bytes' => 1499,
-            'sha256' => '5d531b2d61348161575a23d27154089cb5b04b47ac8b166b68a503a9d108813d',
+        'https://static.6mm.com/media/upload_files/905132a3b929ec1856bf42f75e5c2b1e.png' => [
+            'name' => '买卖数字资产', 'width' => 60, 'height' => 60, 'size_bytes' => 7668,
+            'sha256' => '63949ff964ff73705299c73b4b9178c55bbced77afa1f6e68b4cd4a74e82d3e9',
         ],
-        'https://static.6mm.com/media/upload_files/1f1721572ba12f2fe4de751baa980bb9.png' => [
-            'name' => '法币买币', 'width' => 60, 'height' => 60, 'size_bytes' => 1153,
-            'sha256' => '1713e40f9d76bcf8de7fc22b85095cd6fe8277a03177dc7a8524b77a86912dde',
+        'https://static.6mm.com/media/upload_files/ccdca978fabd137751ef7862f51d4baf.png' => [
+            'name' => '法币买币', 'width' => 60, 'height' => 60, 'size_bytes' => 6460,
+            'sha256' => '60d6fcb229313ac1ed637d784e1a9d0de429599985a4c437691c54bf36e665e6',
         ],
-        'https://static.6mm.com/media/upload_files/e236e0da50e69649cc71a4e8d156040f.png' => [
-            'name' => 'VIP 会员', 'width' => 60, 'height' => 60, 'size_bytes' => 1114,
-            'sha256' => '892868873b4517effb927d11dfcded2b9f9a36604902b21517cf40a0ad8c42ef',
+        'https://static.6mm.com/media/upload_files/e84f02adefd48ead7069c9bd25064a0a.png' => [
+            'name' => 'VIP 会员', 'width' => 60, 'height' => 60, 'size_bytes' => 6668,
+            'sha256' => 'cfc23fd418555a72adcf452a0515002fedb3fd8baeacfb524e66665d2684dcf0',
         ],
-        'https://static.6mm.com/media/upload_files/725a3f8a429208b04744436b8925a52c.png' => [
-            'name' => '合约交易', 'width' => 60, 'height' => 60, 'size_bytes' => 1109,
-            'sha256' => 'c30671566139f3409d12f2155985a08b549e711eb019910b4614031e130f930e',
+        'https://static.6mm.com/media/upload_files/aedf8427e8d7a54d6b165488d6b5717b.png' => [
+            'name' => '合约交易', 'width' => 60, 'height' => 60, 'size_bytes' => 7929,
+            'sha256' => '75836fc248f0bd228f18be4c537588e2a53994c3ff28599327ceeea8d6e20065',
         ],
-        'https://static.6mm.com/media/upload_files/a8bf6192641fb72b430cc3c936d60142.png' => [
-            'name' => '问题反馈', 'width' => 60, 'height' => 60, 'size_bytes' => 1226,
-            'sha256' => '02b0e74d8fae4d99d0aacb9632a2b43b1c5967b4060da0267d2c2e30ee7207d2',
+        'https://static.6mm.com/media/upload_files/75c83c88700ded92b5850bd7ca3fd436.png' => [
+            'name' => '问题反馈', 'width' => 60, 'height' => 60, 'size_bytes' => 7782,
+            'sha256' => 'f50f8524809b2f22c6efebcc1f6057cb47a8e942dcfc80afc652076931d5d2ac',
         ],
     ];
 }

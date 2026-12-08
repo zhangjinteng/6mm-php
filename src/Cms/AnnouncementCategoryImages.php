@@ -7,33 +7,33 @@ namespace SixMm\Shared\Cms;
 final class AnnouncementCategoryImages
 {
     public const PRESETS = [
-        'https://static.6mm.com/media/upload_files/b3f90e3b74d97b5a45ec0ad8c306a8d4.png' => [
-            'name' => '最新动态', 'width' => 192, 'height' => 192, 'size_bytes' => 7671,
-            'sha256' => '757668077ea991f7c1a8366b14205417b2e75167680a77c1459f4a01affee620',
+        'https://static.6mm.com/media/upload_files/b0f404e58cb35eb2ab0ede647c10e0ec.png' => [
+            'name' => '最新动态', 'width' => 192, 'height' => 192, 'size_bytes' => 58163,
+            'sha256' => 'bc8a4a14d04b37e1552b749c593248bd51f56ce2e22d03f526c4d232c06a41d6',
         ],
-        'https://static.6mm.com/media/upload_files/c3fbdce969ac52468d6066f48baaac92.png' => [
-            'name' => '新币上市', 'width' => 192, 'height' => 192, 'size_bytes' => 13376,
-            'sha256' => '25d5c97b1c606b4684e675825b75fefbcd011182e00043ed183e97a8177f724c',
+        'https://static.6mm.com/media/upload_files/8c56a9677bf424bb8c22ebeaeb337058.png' => [
+            'name' => '新币上市', 'width' => 192, 'height' => 192, 'size_bytes' => 48691,
+            'sha256' => '465a75e7723aa3768de2149279d54982b8fff938a0071c7ce6125e95e03e1f4a',
         ],
-        'https://static.6mm.com/media/upload_files/ec97ba6a406af606f6196062dcab91d3.png' => [
-            'name' => '产品更新', 'width' => 192, 'height' => 192, 'size_bytes' => 7709,
-            'sha256' => '2c9127ea1d54f313671551d99b1cc1a3daab54998201f53f6d4407e8601f6b67',
+        'https://static.6mm.com/media/upload_files/0caa900234b97184b3471e3978fb7eb9.png' => [
+            'name' => '产品更新', 'width' => 192, 'height' => 192, 'size_bytes' => 51682,
+            'sha256' => 'a80433263c9c4f2004c3146e277eb384ba418595ea25709d81341fbedf23ed17',
         ],
-        'https://static.6mm.com/media/upload_files/ab979332ea161b42d8c151f1c883e344.png' => [
-            'name' => '下架咨询', 'width' => 192, 'height' => 192, 'size_bytes' => 12290,
-            'sha256' => '5782b06b8cfb8781b490e57ff6b05c14b711352ba4a55f8d561767720ebcf8c1',
+        'https://static.6mm.com/media/upload_files/fd76b6f3cf245ed1614561de02b68c8e.png' => [
+            'name' => '下架咨询', 'width' => 192, 'height' => 192, 'size_bytes' => 47980,
+            'sha256' => 'a50588c3efe61c46b297e53c215489931556dc5a5c11da86f69382cd876dc156',
         ],
-        'https://static.6mm.com/media/upload_files/7afe9877bf109b7dbb6ae2d904a6a6d2.png' => [
-            'name' => '维护/系统升级', 'width' => 192, 'height' => 192, 'size_bytes' => 10511,
-            'sha256' => '458cfa2ac2fb6fc5be6d9d8670788d58a616d76daaf66a48de5ae9499f21b3ec',
+        'https://static.6mm.com/media/upload_files/3229a54053868ae0df1294e06856cd72.png' => [
+            'name' => '维护/系统升级', 'width' => 192, 'height' => 192, 'size_bytes' => 49034,
+            'sha256' => '9f74a5083a157580050f7cb1d18a01d31717e720a084cce861e79c4d8085236a',
         ],
-        'https://static.6mm.com/media/upload_files/32c533b3ca6ff9dcade996388040f916.png' => [
-            'name' => '安全专栏', 'width' => 192, 'height' => 192, 'size_bytes' => 8799,
-            'sha256' => '20ad67c7ca84bd42a7c2256f666d868aff6f4491517269440158c70a6a5d66eb',
+        'https://static.6mm.com/media/upload_files/e24b630927e50eb55411b9e96c3454b7.png' => [
+            'name' => '安全专栏', 'width' => 192, 'height' => 192, 'size_bytes' => 54860,
+            'sha256' => 'adec8c1d83ccf706372b79eaad1ff676ac50589e40cf3915bcc91ccc03510f1e',
         ],
-        'https://static.6mm.com/media/upload_files/9a9e3b4f0a687ed45884fd60281310cc.png' => [
-            'name' => 'API交易', 'width' => 192, 'height' => 192, 'size_bytes' => 7207,
-            'sha256' => '8d6421da56c3f633016d85e155c0b6a5de8e3eb73f1332a04382cccb9fd84b62',
+        'https://static.6mm.com/media/upload_files/8ab79c784b237189289ecd98292e7e8f.png' => [
+            'name' => 'API交易', 'width' => 192, 'height' => 192, 'size_bytes' => 47315,
+            'sha256' => 'd326f10db8bdfbd5af95404631ba1a6c30b07df25284e1e020d0fefcfe325e45',
         ],
     ];
 }
