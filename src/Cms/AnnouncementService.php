@@ -206,7 +206,7 @@ class AnnouncementService
                 'is_enabled', 'published_at', 'scheduled_at', 'created_by_type', 'created_by_id', 'updated_by_name', 'updated_at', 'row_version']);
         }
         return [
-            'lists' => $query->orderBy('sort_order')->orderBy('id')
+            'lists' => $query->orderBy('sort_order')->orderByDesc('id')
                 ->forPage((int) ($p['page_no'] ?? 1), (int) ($p['page_size'] ?? 20))
                 ->get()->map(fn (object $row): array => $this->row($row))->all(),
             'count' => $count,

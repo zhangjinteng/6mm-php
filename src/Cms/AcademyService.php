@@ -107,7 +107,8 @@ class AcademyService
         }
         $count = (clone $query)->count();
         $query->select($table.'.*');
-        if ($kind === 'categories') $query->selectRaw('to_json(difficulty_levels) AS difficulty_levels, (SELECT count(*) FROM cms.content_categories cc JOIN cms.contents c ON c.id = cc.content_id AND c.space_id = cc.space_id WHERE cc.space_id = categories.space_id AND cc.category_id = categories.id AND c.deleted_at IS NULL) AS course_count');
+        if ($kind === 'categories') $query->selectRaw('to_json(difficulty_levels) AS difficulty_levels')
+            ->selectSub($this->activeCategoryCourses()->selectRaw('count(*)'), 'course_count');
         if ($kind === 'courses') $query->selectRaw("(SELECT coalesce(json_agg(json_build_object('id', c.id::text, 'name', c.name) ORDER BY cc.sort_order, cc.category_id), '[]'::json) FROM cms.content_categories cc JOIN cms.categories c ON c.id = cc.category_id AND c.space_id = cc.space_id WHERE cc.content_id = contents.id AND cc.space_id = contents.space_id) AS categories");
         $rows = $query->orderBy('sort_order')->orderByDesc('id')->forPage((int) ($p['page_no'] ?? 1), (int) ($p['page_size'] ?? 20))->get();
         return ['lists' => $rows->map(function ($row) {
@@ -184,19 +185,28 @@ class AcademyService
         });
     }
 
+    /** Shared by the displayed count and deletion guard; legacy and multiple-category links count once. */
+    private function activeCategoryCourses(): Builder
+    {
+        return $this->db()->table('cms.contents as c')->where('c.module', 'academy')->whereNull('c.deleted_at')
+            ->whereColumn('c.space_id', 'categories.space_id')
+            ->where(function (Builder $query): void {
+                $query->whereColumn('c.category_id', 'categories.id')->orWhereExists(function (Builder $links): void {
+                    $links->from('cms.content_categories as cc')->selectRaw('1')
+                        ->whereColumn('cc.content_id', 'c.id')->whereColumn('cc.space_id', 'c.space_id')
+                        ->whereColumn('cc.category_id', 'categories.id');
+                });
+            });
+    }
+
     public function deleteCategory(array $input, array $actor): array
     {
         $p = Validator::make($input, $this->identityRules(true))->validate();
         return $this->mutate($actor, function ($space) use ($p, $actor) {
             $category = $this->editRow('categories', $space, $p);
-            // Keep archived course references and the legacy compatibility anchor intact.
-            $hasRelations = $this->db()->table('cms.content_categories')
-                ->where('space_id', $space->id)->where('category_id', $category->id)->exists();
-            $hasLegacyReferences = $this->db()->table('cms.contents')
-                ->where('space_id', $space->id)->where('module', 'academy')
-                ->where('category_id', $category->id)->exists();
-            if ($hasRelations || $hasLegacyReferences) {
-                $this->fail('分类仍有关联课程（含已删除课程），请先调整课程分类后再删除');
+            if ($this->scoped('categories', $space)->where('id', $category->id)
+                ->addWhereExistsQuery($this->activeCategoryCourses()->selectRaw('1'))->exists()) {
+                $this->fail('分类仍有关联的未删除课程，请先调整课程分类后再删除');
             }
             $this->scoped('categories', $space)->where('id', $category->id)->update([
                 'deleted_at' => now(), 'row_version' => $category->row_version + 1,

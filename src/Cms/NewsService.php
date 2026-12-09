@@ -210,7 +210,7 @@ class NewsService
             }
         }
         return [
-            'lists' => $query->orderBy('sort_order')->orderBy('id')
+            'lists' => $query->orderBy('sort_order')->orderByDesc('id')
                 ->forPage((int) ($p['page_no'] ?? 1), (int) ($p['page_size'] ?? 20))
                 ->get()->map(fn (object $row): array => $this->row($row))->all(),
             'count' => $count,
