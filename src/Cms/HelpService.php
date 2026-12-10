@@ -153,6 +153,7 @@ class HelpService
         $table = $this->table($kind);
         $p = Validator::make($input, [
             'page_no' => 'sometimes|integer|between:1,1000000', 'page_size' => 'sometimes|integer|between:1,100',
+            'category_paging' => 'sometimes|in:roots',
             'code' => 'nullable|string|max:64', 'keyword' => 'nullable|string|max:255',
             'is_enabled' => 'nullable|boolean', 'category_id' => 'nullable|integer|min:1',
             'parent_id' => 'nullable|integer|min:1', 'publish_status' => 'nullable|in:draft,scheduled,published',
@@ -196,7 +197,10 @@ class HelpService
             $this->category($space, (int) $p['parent_id']);
             $query->where('parent_id', $p['parent_id']);
         }
-        $count = (clone $query)->count();
+        $rootPaging = $kind === 'categories' && ($p['category_paging'] ?? null) === 'roots';
+        $matches = clone $query;
+        $count = $rootPaging ? 0 : (clone $query)->count();
+        if ($rootPaging) $query = $this->scoped('categories', $space);
         // A single correlated count, not one additional query per category.
         if ($kind === 'categories') {
             $query->select('categories.*')->selectRaw("(SELECT count(*) FROM cms.contents c
@@ -222,6 +226,7 @@ class HelpService
                     WHERE v.space_id = site.site_space_id AND v.content_id = contents.id
                       AND v.module = contents.module) AS helpful_rate');
         }
+        if ($rootPaging) return CategoryTreePagination::paginate($matches, $query, $p, fn (object $row): array => $this->row($row));
         return [
             'lists' => $query->orderBy('sort_order')->orderByDesc('id')
                 ->forPage((int) ($p['page_no'] ?? 1), (int) ($p['page_size'] ?? 20))

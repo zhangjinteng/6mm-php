@@ -144,6 +144,7 @@ class NewsService
         $table = $this->table($kind);
         $p = Validator::make($input, [
             'page_no' => 'sometimes|integer|between:1,1000000', 'page_size' => 'sometimes|integer|between:1,100',
+            'category_paging' => 'sometimes|in:roots',
             'code' => 'nullable|string|max:64', 'keyword' => 'nullable|string|max:255',
             'is_enabled' => 'nullable|boolean', 'category_id' => 'nullable|integer|min:1',
             'parent_id' => 'nullable|integer|min:1', 'publish_status' => 'nullable|in:draft,scheduled,published',
@@ -187,7 +188,10 @@ class NewsService
             $this->category($space, (int) $p['parent_id']);
             $query->where('parent_id', $p['parent_id']);
         }
-        $count = (clone $query)->count();
+        $rootPaging = $kind === 'categories' && ($p['category_paging'] ?? null) === 'roots';
+        $matches = clone $query;
+        $count = $rootPaging ? 0 : (clone $query)->count();
+        if ($rootPaging) $query = $this->scoped('categories', $space);
         // A single correlated count, not one additional query per category.
         if ($kind === 'categories') {
             $query->select('categories.*')->selectRaw("(SELECT count(*) FROM cms.contents c
@@ -199,6 +203,7 @@ class NewsService
             $query->select(['id', 'space_id', 'code', 'category_id', 'title', 'sort_order', 'publish_status',
                 'is_enabled', 'published_at', 'scheduled_at', 'created_by_type', 'created_by_id', 'updated_by_name', 'updated_at', 'row_version']);
         }
+        if ($rootPaging) return CategoryTreePagination::paginate($matches, $query, $p, fn (object $row): array => $this->row($row), $recentFirst);
         if ($recentFirst) {
             if ($kind === 'categories') {
                 // The admin tree renders roots first. A matching child's edit lifts its parent group.
