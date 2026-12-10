@@ -129,8 +129,8 @@ class AnnouncementService
     public function metadata(): array
     {
         $space = $this->space();
-        $categories = $this->scoped('categories', $space)
-            ->select(['id', 'name', 'parent_id', 'is_enabled', 'sort_order'])
+        $categories = $this->browseCategoryMetadata($space, 'announcement')
+            ->addSelect(['id', 'name', 'is_enabled', 'sort_order'])
             ->orderBy('sort_order')->orderBy('id')->get()->keyBy('id');
         return [
             'source_locale' => $space->source_locale ?? 'zh-CN',
@@ -157,7 +157,8 @@ class AnnouncementService
             'published_from' => 'nullable|date', 'published_to' => 'nullable|date|after_or_equal:published_from',
         ])->validate();
         $space = $this->space();
-        $query = $this->scoped($table, $space);
+        $query = $kind === 'categories' ? $this->browseCategories($space, 'announcement', true) : $this->scoped($table, $space);
+        $parentExpression = $this->browseCategoryParent();
         foreach (['code' => 'code', 'keyword' => $kind === 'articles' ? 'title' : 'name'] as $inputKey => $column) {
             if (!empty($p[$inputKey])) {
                 $term = str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], trim($p[$inputKey]));
@@ -169,13 +170,13 @@ class AnnouncementService
         }
         if ($kind === 'articles') {
             if (!empty($p['category_id'])) {
-                $category = $this->category($space, (int) $p['category_id']);
+                $category = $this->listingCategory($space, 'announcement', (int) $p['category_id']);
                 if (!empty($p['parent_id']) && (int) $category->parent_id !== (int) $p['parent_id']) {
                     $this->fail('一级与二级分类不匹配');
                 }
                 $query->whereIn('category_id', $this->categoryIds($space, $category));
             } elseif (!empty($p['parent_id'])) {
-                $parent = $this->category($space, (int) $p['parent_id']);
+                $parent = $this->listingCategory($space, 'announcement', (int) $p['parent_id']);
                 if ($parent->parent_id !== null) {
                     $this->fail('一级分类必须选择根分类');
                 }
@@ -191,25 +192,30 @@ class AnnouncementService
                 $query->whereRaw('coalesce(published_at, scheduled_at) <= ?', [$p['published_to']]);
             }
         } elseif (!empty($p['parent_id'])) {
-            $this->category($space, (int) $p['parent_id']);
-            $query->where('parent_id', $p['parent_id']);
+            $query->where($this->db()->raw($parentExpression), $p['parent_id']);
         }
         $rootPaging = $kind === 'categories' && ($p['category_paging'] ?? null) === 'roots';
         $matches = clone $query;
         $count = $rootPaging ? 0 : (clone $query)->count();
-        if ($rootPaging) $query = $this->scoped('categories', $space);
+        if ($rootPaging) $query = $this->browseCategories($space, 'announcement', true);
         // A single correlated count, not one additional query per category.
         if ($kind === 'categories') {
-            $query->select('categories.*')->selectRaw("(SELECT count(*) FROM {$this->cmsReadTable('contents')} c
+            $query->select('categories.*')->selectRaw($parentExpression.' as parent_id');
+            if ($this->platformCategoryBrowse) {
+                $query->selectSub($this->browseCategoryCount('announcement'), 'announcement_count');
+            } else {
+                $query->selectRaw("(SELECT count(*) FROM {$this->cmsReadTable('contents')} c
                 WHERE c.space_id = categories.space_id AND c.module = 'announcement' AND c.deleted_at IS NULL
                 AND (c.category_id = categories.id OR c.category_id IN
                     (SELECT child.id FROM {$this->cmsReadTable('categories')} child WHERE child.space_id = categories.space_id
                      AND child.module = 'announcement' AND child.parent_id = categories.id AND child.deleted_at IS NULL))) AS announcement_count");
+            }
         } else {
             $query->select(['id', 'space_id', 'code', 'category_id', 'title', 'sort_order', 'publish_status',
                 'is_enabled', 'published_at', 'scheduled_at', 'created_by_type', 'created_by_id', 'updated_by_name', 'updated_at', 'row_version']);
         }
-        if ($rootPaging) return CategoryTreePagination::paginate($matches, $query, $p, fn (object $row): array => $this->row($row));
+        if ($rootPaging) return CategoryTreePagination::paginate($matches, $query, $p, fn (object $row): array => $this->row($row),
+            false, $this->cmsReadTable('categories'), $parentExpression);
         return [
             'lists' => $query->orderBy('sort_order')->orderByDesc('id')
                 ->forPage((int) ($p['page_no'] ?? 1), (int) ($p['page_size'] ?? 20))
@@ -235,8 +241,11 @@ class AnnouncementService
         return $category;
     }
 
-    private function categoryIds(?object $space, object $category): array
+    private function categoryIds(?object $space, object $category): array|Builder
     {
+        if ($this->platformCategoryBrowse) {
+            return $this->platformCategoryBrowse->physicalIds((int) $category->id, $category->parent_id === null);
+        }
         $ids = [$category->id];
         if ($category->parent_id === null) {
             $ids = array_merge($ids, $this->scoped('categories', $space)->where('parent_id', $category->id)->pluck('id')->all());

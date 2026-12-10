@@ -9,10 +9,10 @@ use Illuminate\Database\Query\Builder;
 /** Page root categories without splitting their children across pages. */
 final class CategoryTreePagination
 {
-    public static function paginate(Builder $matches, Builder $rows, array $params, callable $serialize, bool $recentFirst = false, string $categoryTable = 'cms.categories'): array
+    public static function paginate(Builder $matches, Builder $rows, array $params, callable $serialize, bool $recentFirst = false, string $categoryTable = 'cms.categories', string $parent = 'categories.parent_id'): array
     {
-        $rootIds = (clone $matches)->reorder()->selectRaw('COALESCE(parent_id, id)');
-        $roots = (clone $rows)->whereNull('parent_id')->whereIn('id', $rootIds);
+        $rootIds = (clone $matches)->reorder()->selectRaw("COALESCE({$parent}, categories.id)");
+        $roots = (clone $rows)->whereRaw("({$parent}) IS NULL")->whereIn('id', $rootIds);
         $count = (clone $roots)->count();
         if ($recentFirst) {
             $roots->orderByRaw('(SELECT MAX(member.updated_at) FROM '.$categoryTable.' member
@@ -24,7 +24,7 @@ final class CategoryTreePagination
         if ($page->isEmpty()) return ['lists' => [], 'count' => $count];
 
         // Both queries retain the same tenant/source scope and exclude deleted categories.
-        $children = (clone $rows)->whereIn('parent_id', $page->pluck('id')->all())
+        $children = (clone $rows)->whereIn($rows->getConnection()->raw($parent), $page->pluck('id')->all())
             ->orderBy('sort_order')->orderByDesc('id')->get()->groupBy('parent_id');
         $result = [];
         foreach ($page as $root) {

@@ -74,7 +74,7 @@ class AcademyService
             'source_locale' => $space->source_locale ?? 'zh-CN',
             'cms_source_options' => $this->cmsSourceOptions(),
             'enabled_locales' => $space ? json_decode($this->db()->table('cms.spaces')->where('id', $space->id)->selectRaw('to_json(enabled_locales) AS locales')->value('locales'), true) : ['zh-CN'],
-            'categories' => $this->scoped('categories', $space)->select(['id', 'name', 'is_enabled'])
+            'categories' => $this->browseCategoryMetadata($space, 'academy')->addSelect(['id', 'name', 'is_enabled'])
                 ->selectRaw('to_json(difficulty_levels) AS difficulty_levels')->orderBy('sort_order')->orderBy('id')->get()->map(fn ($r) => $this->row($r))->all(),
         ];
     }
@@ -101,15 +101,31 @@ class AcademyService
         }
         if ($kind === 'courses') {
             if (!empty($p['publish_status'])) $query->where('publish_status', $p['publish_status']);
-            if (!empty($p['category_id'])) $query->whereIn('id', $this->db()->table($this->cmsReadTable('content_categories'))->select('content_id')->where('category_id', $p['category_id'])->whereIn('space_id', $this->cmsSourceScope?->ids() ?? [$this->space()->id ?? -1]));
+            if (!empty($p['category_id'])) {
+                $categoryIds = $this->platformCategoryBrowse
+                    ? $this->platformCategoryBrowse->physicalIds((int) $p['category_id'], false)
+                    : [(int) $p['category_id']];
+                $this->filterCourseCategories($query, $categoryIds);
+            }
             if (!empty($p['published_from'])) $query->whereRaw('coalesce(published_at, scheduled_at) >= ?', [$p['published_from']]);
             if (!empty($p['published_to'])) $query->whereRaw('coalesce(published_at, scheduled_at) <= ?', [$p['published_to']]);
         }
         $count = (clone $query)->count();
         $query->select($table.'.*');
         if ($kind === 'categories') $query->selectRaw('to_json(difficulty_levels) AS difficulty_levels')
-            ->selectSub($this->activeCategoryCourses()->selectRaw('count(*)'), 'course_count');
-        if ($kind === 'courses') $query->selectRaw("(SELECT coalesce(json_agg(json_build_object('id', c.id::text, 'name', c.name) ORDER BY cc.sort_order, cc.category_id), '[]'::json) FROM {$this->cmsReadTable('content_categories')} cc JOIN {$this->cmsReadTable('categories')} c ON c.id = cc.category_id AND c.space_id = cc.space_id WHERE cc.content_id = contents.id AND cc.space_id = contents.space_id) AS categories");
+            ->selectSub($this->platformCategoryBrowse ? $this->browseCategoryCount('academy')
+                : $this->activeCategoryCourses()->selectRaw('count(*)'), 'course_count');
+        if ($kind === 'courses') {
+            $categoryTable = $this->cmsReadTable('categories');
+            $query->selectRaw("coalesce(
+                (SELECT json_agg(json_build_object('id', c.id::text, 'name', c.name) ORDER BY cc.sort_order, cc.category_id)
+                 FROM {$this->cmsReadTable('content_categories')} cc
+                 JOIN {$categoryTable} c ON c.id = cc.category_id AND c.space_id = cc.space_id AND c.deleted_at IS NULL
+                 WHERE cc.content_id = contents.id AND cc.space_id = contents.space_id),
+                (SELECT json_build_array(json_build_object('id', c.id::text, 'name', c.name))
+                 FROM {$categoryTable} c WHERE c.id = contents.category_id AND c.space_id = contents.space_id AND c.deleted_at IS NULL),
+                '[]'::json) AS categories");
+        }
         $rows = $query->orderBy('sort_order')->orderByDesc('id')->forPage((int) ($p['page_no'] ?? 1), (int) ($p['page_size'] ?? 20))->get();
         return ['lists' => $rows->map(function ($row) {
             $data = $this->row($row);
@@ -119,6 +135,16 @@ class AcademyService
     }
 
     private function escapeLike(string $text): string { return str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], $text); }
+
+    private function filterCourseCategories(Builder $query, array|Builder $ids): Builder
+    {
+        return $query->where(function (Builder $query) use ($ids): void {
+            $query->whereIn('contents.category_id', $ids)->orWhereExists(fn (Builder $links) => $links
+                ->from($this->cmsReadTable('content_categories').' as links')->selectRaw('1')
+                ->whereColumn('links.space_id', 'contents.space_id')
+                ->whereColumn('links.content_id', 'contents.id')->whereIn('links.category_id', $ids));
+        });
+    }
 
     private function row(object $row): array
     {

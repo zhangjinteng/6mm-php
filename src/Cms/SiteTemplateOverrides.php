@@ -188,7 +188,7 @@ final class SiteTemplateOverrides
             }
         }
         foreach (['parent_id', 'category_id'] as $field) {
-            if ($field === 'category_id' && $this->module === 'academy') {
+            if ($kind === 'content' && $field === 'category_id' && $this->module === 'academy') {
                 // The course's visible topics are resolved through content_categories.
                 $copy[$field] = null;
             }

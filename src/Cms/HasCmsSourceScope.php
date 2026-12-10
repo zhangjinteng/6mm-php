@@ -12,12 +12,15 @@ trait HasCmsSourceScope
     private ?object $cmsPublishingSpace = null;
     private bool $cmsEffectiveReads = false;
     private bool $cmsPlatformBrowse = false;
+    private ?PlatformCategoryBrowse $platformCategoryBrowse = null;
 
     public function withCmsSourceScope(array $input, string $action, string $module): self
     {
         $this->cmsEffectiveReads = false;
         $this->cmsSourceScope = new CmsSourceScope($this->db(), $input, $action, $module);
         $this->cmsPlatformBrowse = $this->cmsSourceScope->browse && SiteTemplateOverrides::available($this->db());
+        $this->platformCategoryBrowse = $this->cmsPlatformBrowse && in_array($module, ['news', 'academy', 'help', 'announcement'], true)
+            ? new PlatformCategoryBrowse($this->db(), $this->cmsSourceScope->ids(), $module) : null;
         return $this;
     }
 
@@ -26,6 +29,7 @@ trait HasCmsSourceScope
     {
         $input['space_id'] = $spaceId;
         $this->cmsPlatformBrowse = false;
+        $this->platformCategoryBrowse = null;
         unset($input['cms_source_type'], $input['cms_tenant_id']);
         $this->cmsEffectiveReads = in_array($module, ['news', 'academy', 'help', 'announcement'], true)
             && in_array($action, ['categories', 'articles', 'courses', 'metadata', 'categoryDetail', 'articleDetail', 'courseDetail'], true)
@@ -38,6 +42,45 @@ trait HasCmsSourceScope
     private function cmsReadTable(string $table): string
     {
         return 'cms.'.($this->cmsEffectiveReads ? 'effective_' : '').$table;
+    }
+
+    private function browseCategories(?object $space, string $module, bool $tree): Builder
+    {
+        return $this->platformCategoryBrowse
+            ? $this->platformCategoryBrowse->rows($tree)->where('module', $module)->whereNull('deleted_at')
+            : $this->scoped('categories', $space);
+    }
+
+    private function browseCategoryParent(): string
+    {
+        return $this->platformCategoryBrowse?->parentExpression() ?? 'categories.parent_id';
+    }
+
+    private function browseCategoryCount(string $module): Builder
+    {
+        $ids = $this->platformCategoryBrowse->physicalIds($this->db()->raw('categories.id'), $module !== 'academy');
+        $contents = $this->scoped('contents', $this->space())->selectRaw('count(*)');
+        return $module === 'academy'
+            ? $this->filterCourseCategories($contents, $ids)
+            : $contents->whereIn('contents.category_id', $ids);
+    }
+
+    private function browseCategoryMetadata(?object $space, string $module): Builder
+    {
+        if ($this->platformCategoryBrowse && $this->cmsSourceScope?->selected !== null) {
+            // The platform editor requests physical IDs for the selected storage space.
+            return $this->scoped('categories', $space)->selectRaw('categories.parent_id as parent_id');
+        }
+        return $this->browseCategories($space, $module, false)->selectRaw($this->browseCategoryParent().' as parent_id');
+    }
+
+    private function listingCategory(?object $space, string $module, int $id): object
+    {
+        if (!$this->platformCategoryBrowse) return $this->category($space, $id);
+        $category = $this->browseCategories($space, $module, false)->where('categories.id', $id)
+            ->select('categories.*')->selectRaw($this->browseCategoryParent().' as parent_id')->first();
+        if (!$category) $this->fail('分类不存在或不属于当前内容范围');
+        return $category;
     }
 
     private function cmsEntityQuery(string $table): Builder
