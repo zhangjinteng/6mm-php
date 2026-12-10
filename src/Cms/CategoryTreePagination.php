@@ -9,13 +9,13 @@ use Illuminate\Database\Query\Builder;
 /** Page root categories without splitting their children across pages. */
 final class CategoryTreePagination
 {
-    public static function paginate(Builder $matches, Builder $rows, array $params, callable $serialize, bool $recentFirst = false): array
+    public static function paginate(Builder $matches, Builder $rows, array $params, callable $serialize, bool $recentFirst = false, string $categoryTable = 'cms.categories'): array
     {
         $rootIds = (clone $matches)->reorder()->selectRaw('COALESCE(parent_id, id)');
         $roots = (clone $rows)->whereNull('parent_id')->whereIn('id', $rootIds);
         $count = (clone $roots)->count();
         if ($recentFirst) {
-            $roots->orderByRaw('(SELECT MAX(member.updated_at) FROM cms.categories member
+            $roots->orderByRaw('(SELECT MAX(member.updated_at) FROM '.$categoryTable.' member
                 WHERE member.space_id = categories.space_id AND member.module = categories.module
                   AND member.deleted_at IS NULL AND (member.id = categories.id OR member.parent_id = categories.id)) DESC');
         }

@@ -145,7 +145,7 @@ class TranslationWorker
         }
         $kind = $item->category_id ? 'category' : 'content';
         $id = $item->category_id ?: $item->content_id;
-        $entity = $db->table('cms.' . ($kind === 'category' ? 'categories' : 'contents'))->where('space_id', $space->id)->where('id', $id)->whereNull('deleted_at')->first();
+        $entity = $this->currentEntity($space, $kind, $id);
         $unchanged = $entity && isset(TranslationCatalog::MODULES[$entity->module]);
         if ($unchanged) {
             $spec = TranslationCatalog::spec($entity->module, $kind);
@@ -210,9 +210,8 @@ class TranslationWorker
                 }
             } else {
                 $kind = $item->category_id ? 'category' : 'content';
-                $table = $kind === 'category' ? 'categories' : 'contents';
                 $id = $item->category_id ?: $item->content_id;
-                $entity = $db->table('cms.' . $table)->where('space_id', $space->id)->where('id', $id)->whereNull('deleted_at')->first();
+                $entity = $this->currentEntity($space, $kind, $id);
                 $job = $db->table('cms.translation_jobs')->where('id', $item->job_id)->first();
                 $setting = $job ? $db->table('cms.translation_settings')->where('id', $job->setting_id)->first() : null;
                 $safe = $entity && $space->is_enabled && $space->source_locale === $item->source_locale && in_array($item->target_locale, $this->s->targets($space), true) && $setting && (string) $space->translation_setting_id === (string) $setting->id && isset(TranslationCatalog::MODULES[$entity->module]);
@@ -254,6 +253,18 @@ class TranslationWorker
             $db->table('cms.translation_job_items')->where('id', $item->id)->update($result);
             $this->aggregate((int) $item->job_id);
         });
+    }
+
+    private function currentEntity(object $space, string $kind, int|string $id): ?object
+    {
+        $table = $kind === 'category' ? 'categories' : 'contents';
+        $db = $this->s->connection();
+        if ($this->s->usesSiteViews($space)) {
+            return $db->table('cms.effective_'.$table)->where([
+                'space_id'=>$space->id, 'storage_space_id'=>$space->id, 'storage_id'=>$id,
+            ])->first();
+        }
+        return $db->table('cms.'.$table)->where(['space_id'=>$space->id, 'id'=>$id])->whereNull('deleted_at')->first();
     }
 
     private function aggregate(int $jobId): void

@@ -24,9 +24,9 @@ trait HasCategoryImage
         return $options;
     }
 
-    private function categoryImage(array $result, int $id, string $module): array
+    private function categoryImage(array $result, int $id, string $module, bool $inherited = false): array
     {
-        $owner = (int) ($result['cms_tenant_id'] ?? 0);
+        $owner = $inherited ? 0 : (int) ($result['cms_tenant_id'] ?? 0);
         $image = $this->db()->table('cms.media_references as r')
             ->join('cms.media_files as f', 'f.id', '=', 'r.media_id')
             ->where(['r.app_key' => 'platform_admin', 'r.module_key' => $module,

@@ -27,7 +27,7 @@ class AcademyService
 
     private function scoped(string $table, ?object $space): Builder
     {
-        $query = $this->db()->table('cms.'.$table)->where('module', 'academy')->whereNull('deleted_at');
+        $query = $this->cmsEntityQuery($table)->where('module', 'academy')->whereNull('deleted_at');
         return $this->cmsSourceScope?->browse
             ? $this->cmsSourceScope->apply($query)
             : $query->where('space_id', $space->id ?? -1);
@@ -101,7 +101,7 @@ class AcademyService
         }
         if ($kind === 'courses') {
             if (!empty($p['publish_status'])) $query->where('publish_status', $p['publish_status']);
-            if (!empty($p['category_id'])) $query->whereIn('id', $this->db()->table('cms.content_categories')->select('content_id')->where('category_id', $p['category_id'])->whereIn('space_id', $this->cmsSourceScope?->ids() ?? [$this->space()->id ?? -1]));
+            if (!empty($p['category_id'])) $query->whereIn('id', $this->db()->table($this->cmsReadTable('content_categories'))->select('content_id')->where('category_id', $p['category_id'])->whereIn('space_id', $this->cmsSourceScope?->ids() ?? [$this->space()->id ?? -1]));
             if (!empty($p['published_from'])) $query->whereRaw('coalesce(published_at, scheduled_at) >= ?', [$p['published_from']]);
             if (!empty($p['published_to'])) $query->whereRaw('coalesce(published_at, scheduled_at) <= ?', [$p['published_to']]);
         }
@@ -109,7 +109,7 @@ class AcademyService
         $query->select($table.'.*');
         if ($kind === 'categories') $query->selectRaw('to_json(difficulty_levels) AS difficulty_levels')
             ->selectSub($this->activeCategoryCourses()->selectRaw('count(*)'), 'course_count');
-        if ($kind === 'courses') $query->selectRaw("(SELECT coalesce(json_agg(json_build_object('id', c.id::text, 'name', c.name) ORDER BY cc.sort_order, cc.category_id), '[]'::json) FROM cms.content_categories cc JOIN cms.categories c ON c.id = cc.category_id AND c.space_id = cc.space_id WHERE cc.content_id = contents.id AND cc.space_id = contents.space_id) AS categories");
+        if ($kind === 'courses') $query->selectRaw("(SELECT coalesce(json_agg(json_build_object('id', c.id::text, 'name', c.name) ORDER BY cc.sort_order, cc.category_id), '[]'::json) FROM {$this->cmsReadTable('content_categories')} cc JOIN {$this->cmsReadTable('categories')} c ON c.id = cc.category_id AND c.space_id = cc.space_id WHERE cc.content_id = contents.id AND cc.space_id = contents.space_id) AS categories");
         $rows = $query->orderBy('sort_order')->orderByDesc('id')->forPage((int) ($p['page_no'] ?? 1), (int) ($p['page_size'] ?? 20))->get();
         return ['lists' => $rows->map(function ($row) {
             $data = $this->row($row);
@@ -139,7 +139,7 @@ class AcademyService
         if (!$row) $this->fail('记录不存在或不在当前内容模板范围内');
         $result = $this->row($row);
         if ($kind === 'courses') {
-            $result['category_ids'] = $this->db()->table('cms.content_categories')->where('space_id', $row->space_id)->where('content_id', $id)->orderBy('sort_order')->orderBy('category_id')->pluck('category_id')->map(fn ($id) => (string) $id)->all();
+            $result['category_ids'] = $this->db()->table($this->cmsReadTable('content_categories'))->where('space_id', $row->space_id)->where('content_id', $id)->orderBy('sort_order')->orderBy('category_id')->pluck('category_id')->map(fn ($id) => (string) $id)->all();
         }
         return $result;
     }
@@ -188,11 +188,11 @@ class AcademyService
     /** Shared by the displayed count and deletion guard; legacy and multiple-category links count once. */
     private function activeCategoryCourses(): Builder
     {
-        return $this->db()->table('cms.contents as c')->where('c.module', 'academy')->whereNull('c.deleted_at')
+        return $this->db()->table($this->cmsReadTable('contents').' as c')->where('c.module', 'academy')->whereNull('c.deleted_at')
             ->whereColumn('c.space_id', 'categories.space_id')
             ->where(function (Builder $query): void {
                 $query->whereColumn('c.category_id', 'categories.id')->orWhereExists(function (Builder $links): void {
-                    $links->from('cms.content_categories as cc')->selectRaw('1')
+                    $links->from($this->cmsReadTable('content_categories').' as cc')->selectRaw('1')
                         ->whereColumn('cc.content_id', 'c.id')->whereColumn('cc.space_id', 'c.space_id')
                         ->whereColumn('cc.category_id', 'categories.id');
                 });
@@ -345,13 +345,13 @@ class AcademyService
         $space = $this->space();
         if (!$space || !$space->is_enabled) return ['published' => 0, 'skipped' => 0];
         // Page by ID so invalid scheduled entries cannot starve later valid courses.
-        $rows = $this->scoped('contents', $space)->where('publish_status', 'scheduled')->where('scheduled_at', '<=', now())->select('id')->lazyById(100);
+        $rows = $this->scheduledSiteContents($space)->where('publish_status', 'scheduled')->where('scheduled_at', '<=', now())->select('id')->lazyById(100);
         $counts = ['published' => 0, 'skipped' => 0];
         foreach ($rows as $entry) {
             $id = $entry->id;
             try {
                 $result = $this->mutate(['id' => null, 'name' => '课程定时发布', 'type' => 'system'], function ($lockedSpace) use ($id) {
-                    $row = $this->scoped('contents', $lockedSpace)->where('id', $id)->where('publish_status', 'scheduled')->where('scheduled_at', '<=', now())->lockForUpdate()->first();
+                    $row = $this->scheduledSiteContents($lockedSpace)->where('id', $id)->where('publish_status', 'scheduled')->where('scheduled_at', '<=', now())->lockForUpdate()->first();
                     if (!$row) return ['published' => false];
                     $categories = $this->db()->table('cms.content_categories')->where('space_id', $lockedSpace->id)->where('content_id', $id)->pluck('category_id')->all();
                     $this->validateCourse($lockedSpace, (array) $row, $categories);

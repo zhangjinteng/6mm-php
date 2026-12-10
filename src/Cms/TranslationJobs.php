@@ -15,10 +15,15 @@ class TranslationJobs
         $this->service = $service ?? new TranslationService();
     }
 
-    public function create(array $p, array $actor): array
+    public function create(array $p, array $actor, bool $physical = false): array
     {
         $s = $this->service;
         $db = $s->connection();
+        if (!$physical && isset($p['id']) && $s->usesSiteViews($s->space((int) $p['space_id']))) {
+            $overlay = new SiteTemplateOverrides($db, (int) $p['space_id'], $p['module'], $actor);
+            return $overlay->translate($p['kind'], (int) $p['id'], $p['request_key'],
+                fn (int $id): array => $this->create(array_replace($p, ['id'=>$id]), $actor, true));
+        }
         return $db->transaction(function () use ($p, $actor, $s, $db): array {
             $space = $s->space((int) $p['space_id'], true);
             $s->writable($space);
@@ -44,6 +49,11 @@ class TranslationJobs
                 $s->checkTarget($space, $spec, $field, $locales[0]);
             }
             $q = $s->entities($spec, (int) $space->id, $p['module']);
+            if ($s->usesSiteViews($space)) {
+                // Inherited content is already represented by the platform task. Only queue local rows.
+                $q->whereIn('id', $db->table('cms.effective_'.$spec['table'])
+                    ->where(['space_id'=>$space->id, 'storage_space_id'=>$space->id, 'module'=>$p['module']])->select('storage_id'));
+            }
             if (isset($p['id'])) {
                 $q->where('id', $p['id']);
             }

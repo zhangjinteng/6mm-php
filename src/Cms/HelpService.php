@@ -68,7 +68,7 @@ class HelpService
 
     private function scoped(string $table, ?object $space): Builder
     {
-        $query = $this->db()->table('cms.'.$table)->where('module', 'help')->whereNull('deleted_at');
+        $query = $this->cmsEntityQuery($table)->where('module', 'help')->whereNull('deleted_at');
         return $this->cmsSourceScope?->browse
             ? $this->cmsSourceScope->apply($query)
             : $query->where('space_id', $space->id ?? -1);
@@ -203,10 +203,10 @@ class HelpService
         if ($rootPaging) $query = $this->scoped('categories', $space);
         // A single correlated count, not one additional query per category.
         if ($kind === 'categories') {
-            $query->select('categories.*')->selectRaw("(SELECT count(*) FROM cms.contents c
+            $query->select('categories.*')->selectRaw("(SELECT count(*) FROM {$this->cmsReadTable('contents')} c
                 WHERE c.space_id = categories.space_id AND c.module = 'help' AND c.deleted_at IS NULL
                 AND (c.category_id = categories.id OR c.category_id IN
-                    (SELECT child.id FROM cms.categories child WHERE child.space_id = categories.space_id
+                    (SELECT child.id FROM {$this->cmsReadTable('categories')} child WHERE child.space_id = categories.space_id
                      AND child.module = 'help' AND child.parent_id = categories.id AND child.deleted_at IS NULL))) AS help_count");
         } else {
             // A template has no player traffic. A site article with no interactions has zero counts.
@@ -269,11 +269,11 @@ class HelpService
         }
         $result = $this->row($row);
         if ($kind === 'categories') {
-            return $this->categoryImage($result, $id, 'cms.help');
+            return $this->categoryImage($result, (int) ($row->storage_id ?? $id), 'cms.help', $result['template_inherited'] ?? false);
         }
         if ($kind === 'articles') {
-            $result['related_articles'] = $this->db()->table('cms.content_links as l')
-                ->join('cms.contents as c', 'c.id', '=', 'l.related_content_id')
+            $result['related_articles'] = $this->db()->table($this->cmsReadTable('content_links').' as l')
+                ->join($this->cmsReadTable('contents').' as c', 'c.id', '=', 'l.related_content_id')
                 ->where('l.space_id', $row->space_id)->where('l.module', 'help')->where('l.content_id', $row->id)
                 ->where('c.space_id', $row->space_id)->where('c.module', 'help')->whereNull('c.deleted_at')
                 ->orderBy('l.sort_order')->orderBy('c.id')->get(['c.id', 'c.code', 'c.title'])
@@ -491,12 +491,12 @@ class HelpService
             return $counts;
         }
         $actor = ['id' => null, 'name' => '文章定时发布', 'type' => 'system'];
-        $rows = $this->scoped('contents', $space)->where('publish_status', 'scheduled')
+        $rows = $this->scheduledSiteContents($space)->where('publish_status', 'scheduled')
             ->where('scheduled_at', '<=', now())->select('id')->lazyById(100);
         foreach ($rows as $entry) {
             try {
                 $result = $this->mutate($actor, function (object $lockedSpace) use ($entry, $actor): array {
-                    $row = $this->scoped('contents', $lockedSpace)->where('id', $entry->id)
+                    $row = $this->scheduledSiteContents($lockedSpace)->where('id', $entry->id)
                         ->where('publish_status', 'scheduled')->where('scheduled_at', '<=', now())->lockForUpdate()->first();
                     if (!$row) {
                         return ['published' => false];

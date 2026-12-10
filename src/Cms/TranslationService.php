@@ -13,6 +13,7 @@ class TranslationService
 {
     private Connection $db;
     private ?array $allowedSpaceIds;
+    private ?bool $siteViewsAvailable = null;
 
     public function __construct(?Connection $db = null, ?array $allowedSpaceIds = null)
     {
@@ -55,8 +56,8 @@ class TranslationService
         foreach (TranslationCatalog::MODULES as $module => [$label, $icon]) {
             foreach (['content', 'category'] as $kind) {
                 $spec = TranslationCatalog::spec($module, $kind);
-                $count = $space ? $this->entities($spec, $spaceId, $module)->count() : 0;
-                $stats = $space ? $this->stats($spec, $spaceId, $module, $targets) : ['fields' => 0, 'locales' => []];
+                $count = $space ? $this->readEntities($spec, $space, $module)->count() : 0;
+                $stats = $space ? $this->stats($spec, $space, $module, $targets) : ['fields' => 0, 'locales' => []];
                 $expected = $stats['fields'] * count($targets);
                 $completed = array_sum($stats['locales']);
                 $modules[] = [
@@ -117,7 +118,7 @@ class TranslationService
     {
         $spec = TranslationCatalog::spec($p['module'], $p['kind']);
         $space = $this->space((int) $p['space_id']);
-        $q = $this->entities($spec, (int) $space->id, $p['module']);
+        $q = $this->readEntities($spec, $space, $p['module']);
         if (!empty($p['keyword'])) {
             $q->where($p['kind'] === 'category' ? 'name' : 'title', 'ILIKE', '%' . $p['keyword'] . '%');
         }
@@ -125,7 +126,7 @@ class TranslationService
         $page = (int) ($p['page_no'] ?? 1);
         $size = 30;
         $rows = $q->orderBy('sort_order')->orderByDesc('id')->forPage($page, $size)->get()->all();
-        $translations = $this->translationRows($spec, (int) $space->id, array_column($rows, 'id'));
+        $translations = $this->translationRows($spec, (int) $space->id, array_column($rows, 'id'), $this->usesSiteViews($space));
         return [
             'lists' => array_map(fn (object $row): array => $this->summary($spec, $row, $translations, $this->targets($space)), $rows),
             'count' => $count,
@@ -133,13 +134,17 @@ class TranslationService
         ];
     }
 
-    public function detail(array $p): array
+    public function detail(array $p, bool $physical = false): array
     {
         $spec = TranslationCatalog::spec($p['module'], $p['kind']);
         $space = $this->space((int) $p['space_id']);
-        $row = $this->entity($p, $spec);
+        $effective = !$physical && $this->usesSiteViews($space);
+        $row = $effective
+            ? $this->readEntities($spec, $space, $p['module'])->where('id', $p['id'])->first()
+            : $this->entity($p, $spec);
+        if (!$row) $this->fail('翻译对象不存在或不属于当前空间');
         $targets = $this->targets($space);
-        $translations = $this->translationRows($spec, (int) $space->id, [$row->id]);
+        $translations = $this->translationRows($spec, (int) $space->id, [$row->id], $effective);
         $fields = [];
         foreach ($spec['fields'] as $field) {
             $source = (string) ($row->{$field} ?? '');
@@ -168,9 +173,16 @@ class TranslationService
         return $this->summary($spec, $row, $translations, $targets) + ['fields' => $fields, 'space_revision' => (string) $space->revision, 'source_locale' => $space->source_locale];
     }
 
-    public function save(array $p, array $actor): array
+    public function save(array $p, array $actor, bool $physical = false): array
     {
         $spec = TranslationCatalog::spec($p['module'], $p['kind']);
+        if (!$physical && $this->usesSiteViews($this->space((int) $p['space_id']))) {
+            $overlay = new SiteTemplateOverrides($this->db, (int) $p['space_id'], $p['module'], $actor);
+            $overlay->saveTranslation($p['kind'], (int) $p['id'], fn (int $local): array => $this->save(
+                array_replace($p, ['id'=>$local]), $actor, true
+            ));
+            return $this->detail($p);
+        }
         return $this->db->transaction(function () use ($p, $actor, $spec): array {
             $space = $this->space((int) $p['space_id'], true);
             $this->writable($space);
@@ -217,7 +229,7 @@ class TranslationService
                 }
             }
             $this->bump($space, $actor);
-            return $this->detail($p);
+            return $this->detail($p, true);
         });
     }
 
@@ -312,6 +324,12 @@ class TranslationService
         return $s;
     }
 
+    public function usesSiteViews(object $space): bool
+    {
+        return $space->space_type === 'site'
+            && ($this->siteViewsAvailable ??= SiteTemplateOverrides::available($this->db));
+    }
+
     public function targets(object $space): array
     {
         $store = new TranslationSettingsStore($this->db);
@@ -323,6 +341,13 @@ class TranslationService
     public function entities(array $spec, int $space, string $module): Builder
     {
         return $this->db->table('cms.' . $spec['table'])->where('space_id', $space)->where('module', $module)->whereNull('deleted_at');
+    }
+
+    private function readEntities(array $spec, object $space, string $module): Builder
+    {
+        return $this->usesSiteViews($space)
+            ? $this->db->table('cms.effective_'.$spec['table'])->where(['space_id'=>$space->id, 'module'=>$module])
+            : $this->entities($spec, (int) $space->id, $module);
     }
 
     public function entity(array $p, array $spec, bool $lock = false): object
@@ -393,13 +418,13 @@ class TranslationService
         throw ValidationException::withMessages(['translation' => $message]);
     }
 
-    public function translationRows(array $spec, int $space, array $ids): array
+    public function translationRows(array $spec, int $space, array $ids, bool $effective = false): array
     {
         $result = [];
         if (!$ids) {
             return $result;
         }
-        foreach ($this->db->table('cms.' . $spec['translations'])->where('space_id', $space)->whereIn($spec['fk'], $ids)->get() as $t) {
+        foreach ($this->db->table('cms.' . ($effective ? 'effective_' : '') . $spec['translations'])->where('space_id', $space)->whereIn($spec['fk'], $ids)->get() as $t) {
             $result[$t->{$spec['fk']}][$t->field_name ?? 'name'][$t->locale] = $t;
         }
         return $result;
@@ -433,17 +458,18 @@ class TranslationService
         ];
     }
 
-    private function stats(array $spec, int $space, string $module, array $locales): array
+    private function stats(array $spec, object $space, string $module, array $locales): array
     {
         $values = implode(',', array_map(static fn (string $f): string => "('{$f}', e.{$f}::text)", $spec['fields']));
-        $sql = "SELECT e.id, e.space_id, v.field_name, v.source FROM cms.{$spec['table']} e\n            CROSS JOIN LATERAL (VALUES {$values}) v(field_name, source)\n            WHERE e.space_id = ? AND e.module = ? AND e.deleted_at IS NULL AND btrim(coalesce(v.source, '')) <> ''";
-        $fields = (int) $this->db->selectOne("SELECT count(*) as n FROM ({$sql}) f", [$space, $module])->n;
+        $prefix = $this->usesSiteViews($space) ? 'cms.effective_' : 'cms.';
+        $sql = "SELECT e.id, e.space_id, v.field_name, v.source FROM {$prefix}{$spec['table']} e\n            CROSS JOIN LATERAL (VALUES {$values}) v(field_name, source)\n            WHERE e.space_id = ? AND e.module = ? AND e.deleted_at IS NULL AND btrim(coalesce(v.source, '')) <> ''";
+        $fields = (int) $this->db->selectOne("SELECT count(*) as n FROM ({$sql}) f", [$space->id, $module])->n;
         if (!$locales || !$fields) {
             return ['fields' => $fields, 'locales' => []];
         }
         $marks = implode(',', array_fill(0, count($locales), '?'));
         $join = $spec['fk'] === 'content_id' ? 'AND t.field_name=f.field_name' : '';
-        $rows = $this->db->select("SELECT t.locale,count(*) as n FROM ({$sql}) f\n            JOIN cms.{$spec['translations']} t ON t.space_id=f.space_id AND t.{$spec['fk']}=f.id {$join}\n            WHERE t.locale IN ({$marks}) AND t.status='ready'\n            AND t.source_hash=encode(sha256(convert_to(f.source,'UTF8')),'hex') GROUP BY t.locale", array_merge([$space, $module], $locales));
+        $rows = $this->db->select("SELECT t.locale,count(*) as n FROM ({$sql}) f\n            JOIN {$prefix}{$spec['translations']} t ON t.space_id=f.space_id AND t.{$spec['fk']}=f.id {$join}\n            WHERE t.locale IN ({$marks}) AND t.status='ready'\n            AND t.source_hash=encode(sha256(convert_to(f.source,'UTF8')),'hex') GROUP BY t.locale", array_merge([$space->id, $module], $locales));
         return ['fields' => $fields, 'locales' => array_column($rows, 'n', 'locale')];
     }
 }

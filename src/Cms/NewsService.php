@@ -61,7 +61,7 @@ class NewsService
 
     private function scoped(string $table, ?object $space): Builder
     {
-        $query = $this->db()->table('cms.'.$table)->where('module', 'news')->whereNull('deleted_at');
+        $query = $this->cmsEntityQuery($table)->where('module', 'news')->whereNull('deleted_at');
         return $this->cmsSourceScope?->browse
             ? $this->cmsSourceScope->apply($query)
             : $query->where('space_id', $space->id ?? -1);
@@ -194,16 +194,16 @@ class NewsService
         if ($rootPaging) $query = $this->scoped('categories', $space);
         // A single correlated count, not one additional query per category.
         if ($kind === 'categories') {
-            $query->select('categories.*')->selectRaw("(SELECT count(*) FROM cms.contents c
+            $query->select('categories.*')->selectRaw("(SELECT count(*) FROM {$this->cmsReadTable('contents')} c
                 WHERE c.space_id = categories.space_id AND c.module = 'news' AND c.deleted_at IS NULL
                 AND (c.category_id = categories.id OR c.category_id IN
-                    (SELECT child.id FROM cms.categories child WHERE child.space_id = categories.space_id
+                    (SELECT child.id FROM {$this->cmsReadTable('categories')} child WHERE child.space_id = categories.space_id
                      AND child.module = 'news' AND child.parent_id = categories.id AND child.deleted_at IS NULL))) AS news_count");
         } else {
             $query->select(['id', 'space_id', 'code', 'category_id', 'title', 'sort_order', 'publish_status',
                 'is_enabled', 'published_at', 'scheduled_at', 'created_by_type', 'created_by_id', 'updated_by_name', 'updated_at', 'row_version']);
         }
-        if ($rootPaging) return CategoryTreePagination::paginate($matches, $query, $p, fn (object $row): array => $this->row($row), $recentFirst);
+        if ($rootPaging) return CategoryTreePagination::paginate($matches, $query, $p, fn (object $row): array => $this->row($row), $recentFirst, $this->cmsReadTable('categories'));
         if ($recentFirst) {
             if ($kind === 'categories') {
                 // The admin tree renders roots first. A matching child's edit lifts its parent group.
@@ -436,12 +436,12 @@ class NewsService
             return $counts;
         }
         $actor = ['id' => null, 'name' => '新闻定时发布', 'type' => 'system'];
-        $rows = $this->scoped('contents', $space)->where('publish_status', 'scheduled')
+        $rows = $this->scheduledSiteContents($space)->where('publish_status', 'scheduled')
             ->where('scheduled_at', '<=', now())->select('id')->lazyById(100);
         foreach ($rows as $entry) {
             try {
                 $result = $this->mutate($actor, function (object $lockedSpace) use ($entry, $actor): array {
-                    $row = $this->scoped('contents', $lockedSpace)->where('id', $entry->id)
+                    $row = $this->scheduledSiteContents($lockedSpace)->where('id', $entry->id)
                         ->where('publish_status', 'scheduled')->where('scheduled_at', '<=', now())->lockForUpdate()->first();
                     if (!$row) {
                         return ['published' => false];
