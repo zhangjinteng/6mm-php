@@ -24,8 +24,11 @@ final class CategoryTreePagination
         if ($page->isEmpty()) return ['lists' => [], 'count' => $count];
 
         // Both queries retain the same tenant/source scope and exclude deleted categories.
-        $children = (clone $rows)->whereIn($rows->getConnection()->raw($parent), $page->pluck('id')->all())
-            ->orderBy('sort_order')->orderByDesc('id')->get()->groupBy('parent_id');
+        $childQuery = (clone $rows)->whereIn($rows->getConnection()->raw($parent), $page->pluck('id')->all());
+        if ($recentFirst) {
+            $childQuery->orderByDesc('updated_at');
+        }
+        $children = $childQuery->orderBy('sort_order')->orderByDesc('id')->get()->groupBy('parent_id');
         $result = [];
         foreach ($page as $root) {
             $result[] = $serialize($root);
