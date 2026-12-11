@@ -10,7 +10,8 @@ use SixMm\Shared\TenantConfig\ConfigSnapshotWriter;
 /** One durable intent per hostname. No DNS/AWS calls inside a database transaction. */
 final class DomainBindings
 {
-    private const NEW_BINDINGS_PER_24H = 3;
+    public const SERVICE_REMOVAL_REJECTED = 'API/WS 域名不能单独解绑，请解绑该 DNS 区域的最后一个网站域名';
+
     private const RETRY_STATES = ['creating','provisioning','pending_validation','deploying','publishing','deleting'];
 
     public function __construct(private ConnectionInterface $db, private BindingDns $dns, private string $actor,
@@ -29,6 +30,7 @@ final class DomainBindings
     }
     private function scoped(int $tenant,int $site) { return $this->live()->where('tenant_id',$tenant)->where('site_id',$site); }
     private function websites(int $tenant,int $site) { return $this->scoped($tenant,$site)->where('domain_role','website'); }
+    private function services(int $tenant,int $site) { return $this->scoped($tenant,$site)->whereIn('domain_role',['api','ws']); }
 
     private function companionNames(string $zone): array
     {
@@ -58,20 +60,43 @@ final class DomainBindings
         return $result;
     }
 
-    private function reserveCompanions(object $website, int $operator): array
+    private function reserveCompanions(object $website, int $operator, bool $newWebsite = false): array
     {
         $companions = $this->companions($website, true);
-        foreach ($companions as $role=>$item) {
+        foreach ($companions as $item) {
             if (in_array($item['status'], ['deleting','cleanup_paused','disabled','not_found','certificate_error'], true)) {
                 $this->fail('关联域名 '.$item['domain'].' 尚未就绪，请先处理该域名');
             }
-            if ($item['status'] !== 'missing') continue;
+        }
+        $missing = array_filter($companions, static fn($item)=>$item['status']==='missing');
+        $this->assertNewBindingsAllowed((int)$website->tenant_id, (int)$newWebsite + count($missing));
+        foreach ($missing as $role=>$item) {
             $binding = $this->newBinding((int)$website->tenant_id,(int)$website->site_id,$operator,
                 DomainDns::normalize($item['domain']),$website->dns_zone,
                 $this->zoneProof((int)$website->tenant_id,$website->dns_zone),$role);
             $companions[$role] = ['domain'=>$item['domain'],'status'=>'waiting_for_dns','binding'=>(object)$binding];
         }
         return $companions;
+    }
+
+    private function assertNewBindingsAllowed(int $tenant, int $newBindings): void
+    {
+        if ($newBindings === 0) return;
+        $limit = $this->tenantLimit($tenant, true);
+        if ($newBindings > $limit) {
+            $this->fail("本次接入需要 {$newBindings} 次新绑定，超过该白标 24 小时上限 {$limit} 次，请先提高分配上限");
+        }
+        $remainingSlots = max(0, $limit - $this->used($tenant));
+        if ($newBindings > $remainingSlots) {
+            $this->fail("该白标域名配额不足（上限 {$limit} 个，剩余 {$remainingSlots} 个，本次需要 {$newBindings} 个）");
+        }
+        // Canceled bindings still count toward the rolling creation limit.
+        $recent = $this->rows()->where('tenant_id',$tenant)->where('created_at','>',$this->now(-86400))->count();
+        if ($recent >= $limit) $this->fail("该白标最近 24 小时已发起 {$recent} 次新绑定（上限 {$limit} 次），请稍后再试");
+        if ($recent + $newBindings > $limit) {
+            $remaining = $limit - $recent;
+            $this->fail("该白标最近 24 小时最多发起 {$limit} 次新绑定，剩余 {$remaining} 次，本次需要 {$newBindings} 次，请稍后再试");
+        }
     }
 
     private function newBinding(int $tenant,int $site,int $operator,string $domain,string $zone,string $proof,string $role): array
@@ -95,7 +120,7 @@ final class DomainBindings
     {
         $published = $this->table('wl_site_domains')->select('domain')->whereIn('site_id',
             $this->table('wl_sites')->select('site_id')->where('tenant_id', $tenant));
-        $names = $published->union($this->live()->select('domain')->where('tenant_id', $tenant)->where('domain_role','website'));
+        $names = $published->union($this->live()->select('domain')->where('tenant_id', $tenant));
         return $this->db->query()->fromSub($names, 'reserved_domains')->count();
     }
 
@@ -126,7 +151,7 @@ final class DomainBindings
     public function listing(int $tenant,int $site): array
     {
         $this->site($tenant,$site);
-        return $this->websites($tenant,$site)->orderBy('created_at')->get()->map(function($b) {
+        $websites = $this->websites($tenant,$site)->orderBy('created_at')->get()->map(function($b) {
             $waiting = $b->status === 'waiting_for_dns';
             $records = $this->dns->records($b);
             $details = json_decode((string)($b->upstream_details ?? ''),true) ?: [];
@@ -145,11 +170,24 @@ final class DomainBindings
                 'dnsRecords'=>$records,'error'=>$b->last_error ?: collect($related)->first(fn($r)=>$r->last_error !== null)?->last_error,
                 'dependencies'=>array_values(array_map(static fn($item)=>['domain'=>$item['domain'],'status'=>$item['status']],
                     array_filter($companions, static fn($item)=>$item['status']!=='missing'))),
-                'retryable'=>collect([$b,...$related])->contains(fn($r)=>!$r->next_check_at && (int)$r->attempts>=10),
-                'canRetryEarly'=>collect([$b,...$related])->contains(fn($r)=>in_array($r->status,self::RETRY_STATES,true)
-                    && !$r->lease_id && $r->last_error !== null && (int)$r->attempts > 0 && (int)$r->attempts < 10
-                    && $r->next_check_at !== null && strtotime($r->next_check_at) > time())];
+            ] + $this->retryOptions([$b,...$related]);
         })->all();
+        $services = $this->services($tenant,$site)->whereIn('status',['active','deleting','cleanup_paused'])
+            ->orderBy('dns_zone')->orderBy('domain_role')->get()->map(fn($b)=>[
+                'domain'=>$b->domain, 'role'=>$b->domain_role, 'status'=>$b->status,
+                'dnsRecords'=>[], 'error'=>$b->last_error,
+            ] + $this->retryOptions([$b]))->all();
+        return [...$websites,...$services];
+    }
+
+    private function retryOptions(array $bindings): array
+    {
+        return [
+            'retryable'=>collect($bindings)->contains(fn($r)=>!$r->next_check_at && (int)$r->attempts>=10),
+            'canRetryEarly'=>collect($bindings)->contains(fn($r)=>in_array($r->status,self::RETRY_STATES,true)
+                && !$r->lease_id && $r->last_error !== null && (int)$r->attempts > 0 && (int)$r->attempts < 10
+                && $r->next_check_at !== null && strtotime($r->next_check_at) > time()),
+        ];
     }
 
     public function prepare(int $tenant,int $site,int $operator,string $input): void
@@ -170,17 +208,8 @@ final class DomainBindings
                 $this->fail('域名已被使用；已上线域名请联系运维迁移');
             }
             if (in_array($domain,$this->companionNames($zone),true)) $this->fail('请先添加网站域名，API 和 WS 域名会自动绑定');
-            $this->companions((object)['tenant_id'=>$tenant,'dns_zone'=>$zone],true);
-            $limit = $this->tenantLimit($tenant, true);
-            if ($this->used($tenant) >= $limit) $this->fail("该白标域名配额已满（上限 {$limit} 个）");
-            // Unbinding releases a domain slot, but not its creation in the rolling window.
-            $recent = $this->rows()->where('tenant_id', $tenant)->where('domain_role','website')
-                ->where('created_at', '>', $this->now(-86400))->count();
-            if ($recent >= self::NEW_BINDINGS_PER_24H) {
-                $this->fail('该白标最近 24 小时已发起 '.self::NEW_BINDINGS_PER_24H.' 次新绑定，请稍后再试');
-            }
-            $website = $this->newBinding($tenant,$site,$operator,$domain,$zone,$this->zoneProof($tenant,$zone),'website');
-            $this->reserveCompanions((object)$website,$operator);
+            $this->reserveCompanions((object)['tenant_id'=>$tenant,'site_id'=>$site,'dns_zone'=>$zone],$operator,true);
+            $this->newBinding($tenant,$site,$operator,$domain,$zone,$this->zoneProof($tenant,$zone),'website');
         });
     }
 
@@ -263,33 +292,71 @@ final class DomainBindings
         $this->db->transaction(function() use ($tenant,$site,$operator,$domain,$publish,$requirePublished) {
             $this->publicationLock();
             $this->site($tenant,$site);
-            $b = $this->websites($tenant,$site)->where('domain',DomainDns::normalize($domain))->lockForUpdate()->first();
-            if (!$b || $b->status === 'deleting') return;
-            if (!$b->cloudfront_tenant_id && $b->status !== 'waiting_for_dns') $this->fail('正在确认创建结果，请稍后再解绑');
+            $b = $this->scoped($tenant,$site)->where('domain',DomainDns::normalize($domain))->lockForUpdate()->first();
+            if (!$b) return;
+            if ($b->domain_role !== 'website') $this->fail(self::SERVICE_REMOVAL_REJECTED);
+            if (in_array($b->status,['deleting','cleanup_paused'],true)) return;
+            $this->assertRemovable($b);
             $b->actor_type=$this->actor; $b->operator_id=$operator;
             if ($this->table('wl_site_domains')->where('site_id',$site)->where('domain',$b->domain)->exists()) $publish($b,false);
             elseif ($requirePublished) $this->fail('域名不在本站已发布集合中，请刷新后重新确认');
-            $this->rows()->where('binding_id',$b->binding_id)->update(['status'=>$b->cloudfront_tenant_id?'deleting':'deleted',
-                'actor_type'=>$this->actor,'operator_id'=>$operator,
-                'next_check_at'=>$b->cloudfront_tenant_id?($b->lease_id ? $b->next_check_at : $this->now()):null,
-                'lease_id'=>null,'last_error'=>null,'attempts'=>0,'updated_at'=>$this->now()]);
-            if (!$b->cloudfront_tenant_id && !$this->isServiceName($b) && !$this->live()->where('tenant_id',$tenant)
-                ->where('dns_zone',$b->dns_zone)->where('domain_role','website')
-                ->whereNotIn('domain',$this->companionNames($b->dns_zone))->exists()) {
-                $this->live()->where('tenant_id',$tenant)->where('dns_zone',$b->dns_zone)
-                    ->whereIn('domain_role',['api','ws'])->where('status','waiting_for_dns')
-                    ->update(['status'=>'deleted','updated_at'=>$this->now()]);
-            }
+            $this->queueRemoval($b,$operator);
+            if (!$this->isServiceName($b)) $this->removeUnusedServices($b,$operator);
         });
+    }
+
+    private function assertRemovable(object $binding): void
+    {
+        if (!$binding->cloudfront_tenant_id && $binding->status !== 'waiting_for_dns') {
+            $this->fail($binding->domain_role === 'website'
+                ? '正在确认创建结果，请稍后再解绑'
+                : '正在确认关联域名 '.$binding->domain.' 的创建结果，请稍后再解绑');
+        }
+    }
+
+    private function queueRemoval(object $binding,int $operator): void
+    {
+        $this->rows()->where('binding_id',$binding->binding_id)->update([
+            'status'=>$binding->cloudfront_tenant_id?'deleting':'deleted',
+            'actor_type'=>$this->actor,'operator_id'=>$operator,
+            'next_check_at'=>$binding->cloudfront_tenant_id?($binding->lease_id ? $binding->next_check_at : $this->now()):null,
+            'lease_id'=>null,'last_error'=>null,'attempts'=>0,'updated_at'=>$this->now(),
+        ]);
+    }
+
+    private function removeUnusedServices(object $website,int $operator): void
+    {
+        $zone = $website->dns_zone;
+        $names = array_values($this->companionNames($zone));
+        $owned = $this->live()->where('tenant_id',$website->tenant_id);
+        $websites = (clone $owned)->where('domain_role','website')->whereNotIn('domain',$names);
+        if ((clone $websites)->where('dns_zone',$zone)->whereNotIn('status',['deleting','cleanup_paused'])->exists()) return;
+
+        // Published legacy websites have no stored DNS zone. Preserve services for names under the zone
+        // unless a managed binding identifies them as belonging to a different delegated zone.
+        $published = $this->table('wl_site_domains')->whereIn('site_id',
+            $this->table('wl_sites')->select('site_id')->where('tenant_id',$website->tenant_id));
+        if ((clone $published)->whereNotIn('domain',$names)
+            ->where(fn($q)=>$q->where('domain',$zone)->orWhere('domain','like','%.'.$zone))
+            ->whereNotIn('domain',(clone $websites)->where('dns_zone','<>',$zone)->select('domain'))->exists()) return;
+
+        $services = (clone $owned)->where('dns_zone',$zone)->whereIn('domain',$names)->whereIn('domain_role',['api','ws'])
+            ->whereNotIn('status',['deleting','cleanup_paused'])->orderBy('domain')->lockForUpdate()->get();
+        foreach ($services as $service) {
+            $this->assertRemovable($service);
+            $this->queueRemoval($service,$operator);
+        }
     }
 
     public function retry(int $tenant,int $site,string $domain): void
     {
         $this->site($tenant,$site);
         $now = $this->now();
-        $b = $this->websites($tenant,$site)->where('domain',DomainDns::normalize($domain))->first();
+        $host = DomainDns::normalize($domain);
+        $b = $this->websites($tenant,$site)->where('domain',$host)->first();
+        $related = $b && !$this->isServiceName($b) ? array_filter(array_column($this->companions($b,false),'binding')) : [];
+        $b ??= $this->services($tenant,$site)->where('domain',$host)->where('status','deleting')->first();
         if (!$b) return;
-        $related = $this->isServiceName($b) ? [] : array_filter(array_column($this->companions($b,false),'binding'));
         $rows = $this->live()->where('tenant_id',$tenant)->whereIn('binding_id',array_column([$b,...$related],'binding_id'))
             ->whereIn('status',self::RETRY_STATES)->whereNull('lease_id');
         (clone $rows)->whereNull('next_check_at')->where('attempts','>=',10)
