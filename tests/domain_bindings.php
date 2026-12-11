@@ -2,7 +2,8 @@
 declare(strict_types=1);
 
 use Illuminate\Database\SQLiteConnection;
-use SixMm\Shared\TenantBrand\{BindingDns,DomainBindings,DomainConfigException,DomainDns};
+use SixMm\Shared\TenantBrand\{BindingDns,DomainBindings,DomainConfigException,DomainDns,DomainLambdaRuntime};
+use Symfony\Component\Process\Process;
 
 require dirname(__DIR__).'/vendor/autoload.php';
 function check(bool $ok,string $why): void { if (!$ok) throw new RuntimeException($why); }
@@ -16,7 +17,8 @@ foreach ([
     'create table wl_site_config_snapshots(site_id integer, config_version integer)',
     'create table wl_domain_bindings(binding_id text primary key,tenant_id integer,site_id integer,domain text,dns_zone text,
         ownership_token text,cloudfront_tenant_id text,status text,actor_type text,operator_id integer,attempts integer default 0,
-        next_check_at text,lease_id text,last_error text,upstream_details text,created_at text,updated_at text)',
+        next_check_at text,lease_id text,last_error text,upstream_details text,created_at text,updated_at text,
+        domain_role text not null default "website")',
     "create unique index live_domain on wl_domain_bindings(domain) where status <> 'deleted'",
     "insert into wl_sites values(10,1,'enabled'),(20,2,'enabled')",
     "insert into wl_site_domains values(10,'old.example',1),(20,'elsewhere.example',1)",
@@ -24,9 +26,21 @@ foreach ([
 ] as $sql) $db->statement($sql);
 $dns=new class implements BindingDns {
     public bool $ready=false;
-    public function zone(string $d):string {return str_ends_with($d,'.delegated.example.com') ? 'delegated.example.com' : 'example.com';}
-    public function records(object $b):array {return [['type'=>'TXT']];}
-    public function verify(object $b,bool $ownershipOnly=false):void {if (!$ownershipOnly && !$this->ready) throw new DomainConfigException('missing routing record');}
+    public ?string $missing = null;
+    public array $checked = [];
+    public function zone(string $d):string {
+        foreach (['delegated.example.com','quota.example.com','second.example.com','legacy.example.com','batch.example.com',
+            'published.example.com','conflict.example.com','cancel.example.com'] as $zone) {
+            if ($d === $zone || str_ends_with($d,'.'.$zone)) return $zone;
+        }
+        return 'example.com';
+    }
+    public function records(object $b):array {return (new DomainDns(['cname_target'=>'target.example.net']))->records($b);}
+    public function verify(object $b,bool $ownershipOnly=false):void {
+        if ($ownershipOnly) return;
+        $this->checked[] = $b->domain;
+        if (!$this->ready || $b->domain === $this->missing) throw new DomainConfigException('missing routing record');
+    }
 };
 $p=new DomainBindings($db,$dns,'platform',''); $w=new DomainBindings($db,$dns,'white_label','');
 $domain='shop.example.com'; $rows=$db->table('wl_domain_bindings');
@@ -38,10 +52,13 @@ $pub=function($b,$add) use($p,$db) {
 $never=fn()=>throw new RuntimeException('unexpected invocation');
 check($p->listing(1,10)===[],'no legacy markers');
 denied(fn()=>$w->listing(1,20)); denied(fn()=>$p->prepare(1,10,9,'elsewhere.example'));
+foreach (['api','ws'] as $role) $rows->insert(['binding_id'=>'old-'.$role,'tenant_id'=>1,'site_id'=>10,
+    'domain'=>$role.'.example.com','dns_zone'=>'example.com','domain_role'=>$role,'status'=>'active']);
 $w->prepare(1,10,9,'Shop.Example.com.'); $p->prepare(1,10,9,$domain);
-$id=$rows->value('binding_id'); check($rows->count()===1,'dedup across apps'); denied(fn()=>$p->prepare(2,20,8,$domain));
+$website=fn()=>$db->table('wl_domain_bindings')->where('domain',$domain)->where('domain_role','website');
+$id=$website()->value('binding_id'); check($website()->count()===1,'dedup across apps'); denied(fn()=>$p->prepare(2,20,8,$domain));
 $p->verifyOwnership(1,10,$domain);
-check($w->listing(1,10)[0]['ownershipVerified'] && $rows->value('status')==='waiting_for_dns','TXT verification resumes across hosts without scheduling Lambda');
+check($w->listing(1,10)[0]['ownershipVerified'] && $website()->value('status')==='waiting_for_dns','TXT verification resumes across hosts without scheduling Lambda');
 denied(fn()=>$p->verify(1,10,9,$domain)); check($p->sweep($never,$never,$never)===0,'no AWS before routing proof');
 denied(fn()=>$db->transaction(fn()=>$p->guardSave(['tenant_id'=>1,'site_id'=>10,'domains'=>[['domain'=>$domain,'is_primary'=>true]]])));
 $dns->ready=true; $w->verify(1,10,9,$domain);
@@ -91,7 +108,7 @@ $p->sweep(fn()=>['tenantId'=>'aws-7','status'=>'deleting','retryAfterSeconds'=>3
 $due();$p->sweep(fn()=>['tenantId'=>'aws-7','status'=>'deleted'],$pub,$never);
 check($p->quota(1,10)['used']===2,'confirmed deletion releases capacity');
 $p->setLimit(1,10,3,static fn()=>null);
-$w->prepare(2,20,9,$domain); check($rows->where('site_id',20)->value('binding_id')!==$id,'new id after deleted');
+denied(fn()=>$w->prepare(2,20,9,$domain)); // companions remain reserved by the original tenant
 $race='race.example.com';
 $w->prepare(1,10,9,$race); $w->verify(1,10,9,$race);
 $w->sweep(fn()=>['tenantId'=>'aws-race','status'=>'deploying'],$pub,$never);
@@ -104,19 +121,19 @@ check($db->table('wl_domain_bindings')->where('domain',$race)->value('status')==
 check(!$db->table('wl_site_domains')->where('domain',$race)->exists(),'late poll cannot publish');
 $db->statement("insert into wl_tenants(tenant_id,domain_binding_limit) values (3,10),(4,10)");
 $db->statement("insert into wl_sites values(30,3,'enabled'),(40,4,'enabled')");
-$p->prepare(3,30,8,'one.example.com');
-$p->remove(3,30,8,'one.example.com',$never);
-$w->prepare(3,30,9,'one.example.com'); // a new reservation after unbinding
-$p->prepare(3,30,8,'two.example.com');
-$w->prepare(3,30,9,'two.example.com'); // idempotent even at the rolling limit
+$p->prepare(3,30,8,'one.quota.example.com');
+$p->remove(3,30,8,'one.quota.example.com',$never);
+$w->prepare(3,30,9,'one.quota.example.com'); // a new reservation after unbinding
+$p->prepare(3,30,8,'two.quota.example.com');
+$w->prepare(3,30,9,'two.quota.example.com'); // idempotent even at the rolling limit
 check($p->quota(3,30)===['used'=>2,'limit'=>10],'live quota is independent of creation history');
-denied(fn()=>$w->prepare(3,30,9,'three.example.com'));
-check($db->table('wl_domain_bindings')->where('tenant_id',3)->count()===3,'fourth request creates no row');
-$w->prepare(4,40,9,'other.example.com'); // separate tenant, same operator
+denied(fn()=>$w->prepare(3,30,9,'three.quota.example.com'));
+check($db->table('wl_domain_bindings')->where('tenant_id',3)->where('domain_role','website')->count()===3,'fourth request creates no row');
+$w->prepare(4,40,9,'other.second.example.com'); // separate tenant, same operator
 $db->table('wl_domain_bindings')->where('tenant_id',3)->where('status','deleted')
     ->update(['created_at'=>gmdate('Y-m-d H:i:s',time()-86400).'+00:00']);
-$w->prepare(3,30,9,'three.example.com');
-denied(fn()=>$p->prepare(3,30,8,'four.example.com'));
+$w->prepare(3,30,9,'three.quota.example.com');
+denied(fn()=>$p->prepare(3,30,8,'four.quota.example.com'));
 $cfg=['cname_target'=>'target.example.net','apex_ready'=>true,'apex_ipv4'=>['1.1.1.1','8.8.8.8','9.9.9.9']];
 $b=(object)['domain'=>'brand.co.uk','dns_zone'=>'brand.co.uk','ownership_token'=>'abc'];
 check((new DomainDns([]))->records($b)===[],'apex pending');
@@ -124,24 +141,103 @@ check((new DomainDns($cfg))->records($b)[1]['name']==='@','apex A records');
 $b->domain='shop.brand.co.uk'; check((new DomainDns($cfg))->records($b)[1]['name']==='shop','zone-relative CNAME');
 check((new DomainDns($cfg))->records($b)[0]===['type'=>'TXT','name'=>'_6mm-verify.shop','values'=>['abc']],'pending legacy hostname proof unchanged');
 $proofFor=fn(int $tenant,string $host)=>$db->table('wl_domain_bindings')->where('tenant_id',$tenant)->where('domain',$host)->first();
-$one=$proofFor(3,'one.example.com'); $two=$proofFor(3,'two.example.com');
+$one=$proofFor(3,'one.quota.example.com'); $two=$proofFor(3,'two.quota.example.com');
 $proof=(new DomainDns($cfg))->records($two);
-check($proof[0]['name']==='_6mm-verify' && $proof[0]['ownershipZone']==='example.com' && $proof[1]['name']==='two','TXT at zone, CNAME at new hostname');
-check($one->ownership_token===$two->ownership_token && $proofFor(3,'three.example.com')->ownership_token===$two->ownership_token,'same tenant and zone reuse TXT across actors, even after deletion');
-check($proofFor(4,'other.example.com')->ownership_token!==$two->ownership_token,'separate tenants cannot share proof');
+check($proof[0]['name']==='_6mm-verify' && $proof[0]['ownershipZone']==='quota.example.com' && $proof[1]['name']==='two','TXT at zone, CNAME at new hostname');
+check($one->ownership_token===$two->ownership_token && $proofFor(3,'three.quota.example.com')->ownership_token===$two->ownership_token,'same tenant and zone reuse TXT across actors, even after deletion');
+check($proofFor(4,'other.second.example.com')->ownership_token!==$two->ownership_token,'separate tenants cannot share proof');
 $p->prepare(4,40,8,'host.delegated.example.com');
 $delegated=$proofFor(4,'host.delegated.example.com');
-check($delegated->ownership_token!==$proofFor(4,'other.example.com')->ownership_token && (new DomainDns($cfg))->records($delegated)[0]['ownershipZone']==='delegated.example.com','delegated zone needs its own proof');
-$w->verify(3,30,8,'three.example.com');
+check($delegated->ownership_token!==$proofFor(4,'other.second.example.com')->ownership_token && (new DomainDns($cfg))->records($delegated)[0]['ownershipZone']==='delegated.example.com','delegated zone needs its own proof');
+$w->verify(3,30,8,'three.quota.example.com');
 $dns->ready=false;
-denied(fn()=>$p->verify(3,30,8,'two.example.com'));
-check($proofFor(3,'two.example.com')->status==='waiting_for_dns','reuse never bypasses live DNS checks');
+denied(fn()=>$p->verify(3,30,8,'two.quota.example.com'));
+check($proofFor(3,'two.quota.example.com')->status==='waiting_for_dns','reuse never bypasses live DNS checks');
 $db->statement("insert into wl_tenants(tenant_id) values (5)");
 $db->statement("insert into wl_sites values(50,5,'enabled')");
 $legacyToken=bin2hex(random_bytes(24));
-$db->table('wl_domain_bindings')->insert(['binding_id'=>'old-apex','tenant_id'=>5,'site_id'=>50,'domain'=>'example.com',
-    'dns_zone'=>'example.com','ownership_token'=>$legacyToken,'status'=>'active']);
-$p->prepare(5,50,9,'after-apex.example.com');
-check((new DomainDns($cfg))->records($proofFor(5,'after-apex.example.com'))[0]['values']===[$legacyToken],'old apex TXT remains usable at its original name');
+$db->table('wl_domain_bindings')->insert(['binding_id'=>'old-apex','tenant_id'=>5,'site_id'=>50,'domain'=>'legacy.example.com',
+    'dns_zone'=>'legacy.example.com','ownership_token'=>$legacyToken,'status'=>'active']);
+$p->prepare(5,50,9,'after-apex.legacy.example.com');
+check((new DomainDns($cfg))->records($proofFor(5,'after-apex.legacy.example.com'))[0]['values']===[$legacyToken],'old apex TXT remains usable at its original name');
 denied(fn()=>DomainDns::normalize('*.example.com')); check(DomainDns::normalize('bücher.example')==='xn--bcher-kva.example','IDNA');
-echo "OK: shared binding lifecycle, isolation, retry, publication, deletion, DNS records and legacy preservation\n";
+
+$db->table('wl_domain_bindings')->update(['next_check_at'=>null]);
+$db->statement('insert into wl_tenants(tenant_id) values (6),(7),(8)');
+$db->statement("insert into wl_sites values(60,6,'enabled'),(70,7,'enabled'),(80,8,'enabled')");
+$domain = 'a.batch.example.com';
+$dns->ready = true;
+$p->prepare(6,60,11,$domain);
+$w->prepare(6,60,12,$domain);
+$group = fn()=>$db->table('wl_domain_bindings')->where('tenant_id',6)->where('dns_zone','batch.example.com');
+check($group()->count()===3 && $p->quota(6,60)['used']===1,'group is reserved once across both hosts, with one quota slot');
+$instructions = $w->listing(6,60)[0]['dnsRecords'];
+check(array_column($instructions,'name')===['_6mm-verify','a','api','ws'],'one TXT and three routing instructions');
+check(count(array_unique(array_column(array_slice($instructions,1),'values'),SORT_REGULAR))===1,'three CNAME targets match');
+try { $w->prepare(7,70,12,'other.batch.example.com'); throw new LogicException('expected conflict'); }
+catch(DomainConfigException $e) { check($e->getMessage()==='域名无法重复绑定','foreign service hostname conflicts'); }
+check(!$db->table('wl_domain_bindings')->where('tenant_id',7)->exists(),'conflict reserves no website');
+
+$dns->missing = 'ws.batch.example.com';
+$p->verifyOwnership(6,60,$domain);
+denied(fn()=>$p->verify(6,60,11,$domain));
+check($group()->whereNotNull('next_check_at')->count()===0 && $p->sweep($never,$never,$never,$never)===0,'one missing DNS record schedules nothing');
+$dns->missing = null;
+$dns->checked = [];
+$w->verify(6,60,12,$domain);
+check($dns->checked===[$domain,'api.batch.example.com','ws.batch.example.com'],'all necessary hosts checked before queueing');
+check($group()->where('actor_type','white_label')->where('status','creating')->count()===3,'three jobs released together');
+
+$events = new ArrayObject();
+$runtime = new DomainLambdaRuntime([],fn()=>new class($events) extends Process {
+    public function __construct(private ArrayObject $events) { parent::__construct([PHP_BINARY,'-v']); }
+    private function data(): array { return json_decode($this->getInput(),true,512,JSON_THROW_ON_ERROR); }
+    public function start(?callable $callback=null,array $env=[]):void { $this->events[]='start:'.$this->data()['binding']['domain']; }
+    public function wait(?callable $callback=null):int { $this->events[]='wait:'.$this->data()['binding']['domain']; return 0; }
+    public function isSuccessful():bool { return !str_starts_with($this->data()['binding']['domain'],'ws.'); }
+    public function getErrorOutput():string { return '{"reason":"mock outage"}'; }
+    public function getOutput():string {
+        $data=$this->data();
+        check($data['action']==='createDomain','only create goes to the parallel runner');
+        return json_encode(['status'=>'active','tenantId'=>'mock-'.$data['binding']['binding_id']],JSON_THROW_ON_ERROR);
+    }
+});
+$logged = new ArrayObject();
+check($w->sweep($never,$pub,static function($id) use($logged){$logged[]=$id;},$runtime->createBatch(...))===3,'all three are dispatched by the same worker');
+$events = $events->getArrayCopy();
+check(array_map(fn($e)=>explode(':',$e)[0],$events)===['start','start','start','wait','wait','wait'],'all mock processes start before waiting');
+check($group()->where('domain',$domain)->value('status')==='publishing'
+    && !$db->table('wl_site_domains')->where('domain',$domain)->exists(),'website does not publish before WS is ready');
+check($group()->where('domain_role','api')->value('status')==='active' && count($logged)===1,'only failed companion is retried');
+$ws = $group()->where('domain_role','ws')->first();
+$w->retry(6,60,$domain);
+$w->sweep(function($action,$row)use($ws) {
+    check($action==='createDomain' && $row->binding_id===$ws->binding_id,'retry only WS with original binding id');
+    return ['status'=>'active','tenantId'=>'mock-recovered'];
+},$pub,$never);
+$group()->where('domain',$domain)->update(['next_check_at'=>'2000-01-01']);
+$w->sweep($never,$pub,$never);
+check($db->table('wl_site_domains')->where('site_id',60)->pluck('domain')->all()===[$domain],'only the website is published to website snapshots');
+
+$p->prepare(6,60,11,'b.batch.example.com');
+$dns->checked=[];
+$p->verify(6,60,11,'b.batch.example.com');
+check($group()->count()===4 && $dns->checked===['b.batch.example.com'],'reuse skips already-bound companions');
+$p->sweep(function($action,$row) { check($row->domain==='b.batch.example.com','no duplicate companion create'); return ['status'=>'active','tenantId'=>'mock-b']; },$pub,$never);
+$p->remove(6,60,11,'b.batch.example.com',$pub);
+check($group()->whereIn('domain_role',['api','ws'])->where('status','active')->count()===2,'unlinking a website keeps live service aliases');
+$group()->where('status','deleting')->update(['next_check_at'=>null]);
+
+$db->table('wl_site_domains')->insert(['site_id'=>70,'domain'=>'api.published.example.com','is_primary'=>false]);
+$p->prepare(7,70,11,'a.published.example.com');
+check($db->table('wl_domain_bindings')->where('dns_zone','published.example.com')->pluck('domain_role')->all()===['website','ws'],
+    'own legacy published API is reused, missing WS gets a binding');
+$db->table('wl_site_domains')->insert(['site_id'=>80,'domain'=>'ws.conflict.example.com','is_primary'=>false]);
+try { $p->prepare(7,70,11,'a.conflict.example.com'); throw new LogicException('expected legacy conflict'); }
+catch(DomainConfigException $e) { check($e->getMessage()==='域名无法重复绑定','published-only foreign aliases also conflict'); }
+
+$w->prepare(8,80,12,'a.cancel.example.com');
+$w->remove(8,80,12,'a.cancel.example.com',$never);
+check($db->table('wl_domain_bindings')->where('dns_zone','cancel.example.com')->where('status','deleted')->count()===3,
+    'canceling the only waiting website releases unpublished companions');
+echo "OK: lifecycle, ownership conflicts, triple DNS gate, mock parallel invocation, isolated retry, quota and cleanup\n";
