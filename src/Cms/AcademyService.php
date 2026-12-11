@@ -15,6 +15,7 @@ use Illuminate\Validation\ValidationException;
 class AcademyService
 {
     use HasCmsSourceScope;
+    use ListsByRecentEdit;
 
     private function db(): Connection { return DB::connection('pgsql'); }
 
@@ -126,6 +127,7 @@ class AcademyService
                  FROM {$categoryTable} c WHERE c.id = contents.category_id AND c.space_id = contents.space_id AND c.deleted_at IS NULL),
                 '[]'::json) AS categories");
         }
+        if ($this->recentEditOrder) $this->orderByRecentEdit($query);
         $rows = $query->orderBy('sort_order')->orderByDesc('id')->forPage((int) ($p['page_no'] ?? 1), (int) ($p['page_size'] ?? 20))->get();
         return ['lists' => $rows->map(function ($row) {
             $data = $this->row($row);

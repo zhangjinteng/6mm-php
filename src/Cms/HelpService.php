@@ -15,6 +15,7 @@ use Illuminate\Validation\ValidationException;
 class HelpService
 {
     use HasCmsSourceScope, HasCategoryImage;
+    use ListsByRecentEdit;
 
     public static function identityRules(bool $edit): array
     {
@@ -233,7 +234,8 @@ class HelpService
                       AND v.module = contents.module) AS helpful_rate");
         }
         if ($rootPaging) return CategoryTreePagination::paginate($matches, $query, $p, fn (object $row): array => $this->row($row),
-            false, $this->cmsReadTable('categories'), $parentExpression);
+            $this->recentEditOrder, $this->cmsReadTable('categories'), $parentExpression);
+        if ($this->recentEditOrder) $this->orderByRecentEdit($query, $kind === 'categories' ? $parentExpression : null);
         return [
             'lists' => $query->orderBy('sort_order')->orderByDesc('id')
                 ->forPage((int) ($p['page_no'] ?? 1), (int) ($p['page_size'] ?? 20))
