@@ -60,9 +60,16 @@ trait HasCmsSourceScope
     {
         $ids = $this->platformCategoryBrowse->physicalIds($this->db()->raw('categories.id'), $module !== 'academy');
         $contents = $this->scoped('contents', $this->space())->selectRaw('count(*)');
-        return $module === 'academy'
-            ? $this->filterCourseCategories($contents, $ids)
-            : $contents->whereIn('contents.category_id', $ids);
+        if ($module !== 'academy') return $contents->whereIn('contents.category_id', $ids);
+
+        // Both the legacy course category and topic links use these same inherited IDs.
+        // Materialize them once for this category, outside the scan of individual courses.
+        $db = $this->db();
+        $count = $this->filterCourseCategories($contents, $db->table('category_ids')->select('id'));
+        return $db->query()->selectRaw(
+            '(WITH category_ids AS MATERIALIZED ('.$ids->toSql().') '.$count->toSql().')',
+            array_merge($ids->getBindings(), $count->getBindings())
+        );
     }
 
     private function browseCategoryMetadata(?object $space, string $module): Builder
