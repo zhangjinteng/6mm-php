@@ -182,9 +182,14 @@ final class SiteTemplateOverrides
                 $copy['name'] = 'CMS template '.$id;
                 $copy['icon_key'] = null;
             } else {
+                // A reference has no body and must never be published or scheduled on its own.
+                // The effective view still reads the template's publication state and translations.
                 $copy = array_replace($copy, array_fill_keys([
                     'summary', 'seo_description', 'cover_url', 'content_source', 'author_name', 'search_keywords',
-                ], null), ['title'=>'CMS template '.$id, 'body_html'=>'']);
+                    'scheduled_at', 'published_at',
+                ], null), [
+                    'title'=>'CMS template '.$id, 'body_html'=>'', 'publish_status'=>'draft', 'is_enabled'=>false,
+                ]);
             }
         }
         foreach (['parent_id', 'category_id'] as $field) {
