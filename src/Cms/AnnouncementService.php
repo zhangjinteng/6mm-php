@@ -195,29 +195,13 @@ class AnnouncementService
         } elseif (!empty($p['parent_id'])) {
             $query->where($this->db()->raw($parentExpression), $p['parent_id']);
         }
-        $rootPaging = $kind === 'categories' && ($p['category_paging'] ?? null) === 'roots';
-        $matches = clone $query;
-        $count = $rootPaging ? 0 : (clone $query)->count();
-        if ($rootPaging) $query = $this->browseCategories($space, 'announcement', true);
-        // A single correlated count, not one additional query per category.
         if ($kind === 'categories') {
-            $query->select('categories.*')->selectRaw($parentExpression.' as parent_id');
-            if ($this->platformCategoryBrowse) {
-                $query->selectSub($this->browseCategoryCount('announcement'), 'announcement_count');
-            } else {
-                $query->selectRaw("(SELECT count(*) FROM {$this->cmsReadTable('contents')} c
-                WHERE c.space_id = categories.space_id AND c.module = 'announcement' AND c.deleted_at IS NULL
-                AND (c.category_id = categories.id OR c.category_id IN
-                    (SELECT child.id FROM {$this->cmsReadTable('categories')} child WHERE child.space_id = categories.space_id
-                     AND child.module = 'announcement' AND child.parent_id = categories.id AND child.deleted_at IS NULL))) AS announcement_count");
-            }
-        } else {
-            $query->select(['id', 'space_id', 'code', 'category_id', 'title', 'sort_order', 'publish_status',
-                'is_enabled', 'published_at', 'scheduled_at', 'created_by_type', 'created_by_id', 'updated_by_name', 'updated_at', 'row_version']);
+            return $this->listTreeCategories($query, $space, 'announcement', $p, $this->recentEditOrder);
         }
-        if ($rootPaging) return CategoryTreePagination::paginate($matches, $query, $p, fn (object $row): array => $this->row($row),
-            $this->recentEditOrder, $this->cmsReadTable('categories'), $parentExpression);
-        if ($this->recentEditOrder) $this->orderByRecentEdit($query, $kind === 'categories' ? $parentExpression : null);
+        $count = (clone $query)->count();
+        $query->select(['id', 'space_id', 'code', 'category_id', 'title', 'sort_order', 'publish_status',
+            'is_enabled', 'published_at', 'scheduled_at', 'created_by_type', 'created_by_id', 'updated_by_name', 'updated_at', 'row_version']);
+        if ($this->recentEditOrder) $this->orderByRecentEdit($query);
         return [
             'lists' => $query->orderBy('sort_order')->orderByDesc('id')
                 ->forPage((int) ($p['page_no'] ?? 1), (int) ($p['page_size'] ?? 20))

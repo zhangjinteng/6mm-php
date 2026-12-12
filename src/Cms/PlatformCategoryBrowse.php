@@ -39,29 +39,34 @@ final class PlatformCategoryBrowse
 
     public function physicalIds(int|Expression $categoryId, bool $descendants): Builder
     {
-        $siteIds = $this->siteCategories()->selectRaw('coalesce(own.local_category_id, effective.storage_id)')
-            ->where(function (Builder $query) use ($categoryId, $descendants): void {
-                $query->where('effective.storage_id', $categoryId)
-                    ->orWhere('own.local_category_id', $categoryId);
-                if ($descendants) {
-                    $query->orWhere($this->db->raw('coalesce(parent.local_category_id, effective.parent_id)'), $categoryId);
-                }
-            });
+        return $this->categoryMappings($descendants)->where('mapping.display_id', $categoryId)
+            ->select('physical.id');
+    }
 
-        return $this->db->table('cms.categories as physical')->select('physical.id')
+    /** Invert the displayed-to-physical lookup once, including references and overridden parents. */
+    public function categoryMappings(bool $descendants): Builder
+    {
+        $parent = $descendants ? ', (coalesce(parent.local_category_id, effective.parent_id))' : '';
+        $sites = $this->siteCategories()
+            ->crossJoin($this->db->raw("lateral (values (effective.storage_id), (own.local_category_id){$parent}) shown(display_id)"))
+            ->whereNotNull('shown.display_id')
+            ->selectRaw('coalesce(own.local_category_id, effective.storage_id) as physical_id, shown.display_id');
+
+        $parent = $descendants ? ', (template.parent_id)' : '';
+        $templates = $this->db->table('cms.categories as template')
+            ->whereIn('template.space_id', $this->db->table('cms.spaces')
+                ->where('space_type', 'template')->where('template_key', 'default')->select('id'))
+            ->where('template.module', $this->module)
+            ->crossJoin($this->db->raw("lateral (values (template.id){$parent}) shown(display_id)"))
+            ->whereNotNull('shown.display_id')
+            ->select('template.id as physical_id', 'shown.display_id');
+
+        // A template can be visible through multiple sites. Keep each pair only once.
+        return $this->db->table('cms.categories as physical')
+            ->joinSub($sites->union($templates), 'mapping', 'mapping.physical_id', '=', 'physical.id')
             ->where('physical.module', $this->module)->whereIn('physical.space_id', $this->spaces)
             ->whereNull('physical.deleted_at')
-            ->where(function (Builder $query) use ($categoryId, $descendants, $siteIds): void {
-                $query->whereIn('physical.id', $siteIds)
-                    ->orWhere(function (Builder $query) use ($categoryId, $descendants): void {
-                        $query->whereIn('physical.space_id', $this->db->table('cms.spaces')
-                            ->where('space_type', 'template')->where('template_key', 'default')->select('id'))
-                            ->where(function (Builder $query) use ($categoryId, $descendants): void {
-                                $query->where('physical.id', $categoryId);
-                                if ($descendants) $query->orWhere('physical.parent_id', $categoryId);
-                            });
-                    });
-            });
+            ->select('physical.space_id as owner_id', 'physical.id as physical_id', 'mapping.display_id');
     }
 
     public function parentExpression(): string

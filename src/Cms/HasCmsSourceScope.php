@@ -56,20 +56,79 @@ trait HasCmsSourceScope
         return $this->platformCategoryBrowse?->parentExpression() ?? 'categories.parent_id';
     }
 
-    private function browseCategoryCount(string $module): Builder
+    private function listTreeCategories(Builder $matches, ?object $space, string $module, array $params, bool $recentFirst): array
     {
-        $ids = $this->platformCategoryBrowse->physicalIds($this->db()->raw('categories.id'), $module !== 'academy');
-        $contents = $this->scoped('contents', $this->space())->selectRaw('count(*)');
-        if ($module !== 'academy') return $contents->whereIn('contents.category_id', $ids);
+        $rootPaging = ($params['category_paging'] ?? null) === 'roots';
+        $rows = $rootPaging ? $this->browseCategories($space, $module, true) : clone $matches;
+        $parent = $this->browseCategoryParent();
+        $rows->select('categories.*')->selectRaw($parent.' as parent_id');
+        if ($rootPaging) {
+            // Keep counts out of the root total, root page and child queries. Load them once for the whole page.
+            $page = CategoryTreePagination::paginate($matches, $rows, $params, static fn (object $row): object => $row,
+                $recentFirst, $this->cmsReadTable('categories'), $parent);
+        } else {
+            $count = $matches->count();
+            if ($recentFirst) $this->orderByRecentEdit($rows, $parent);
+            $page = ['lists' => $rows->orderBy('sort_order')->orderByDesc('id')
+                ->forPage((int) ($params['page_no'] ?? 1), (int) ($params['page_size'] ?? 20))->get()->all(), 'count' => $count];
+        }
+        $this->addCategoryCounts($page['lists'], $space, $module);
+        $page['lists'] = array_map(fn (object $row): array => $this->row($row), $page['lists']);
+        return $page;
+    }
 
-        // Both the legacy course category and topic links use these same inherited IDs.
-        // Materialize them once for this category, outside the scan of individual courses.
+    /** Count scoped content once per displayed category, without a correlated scan for every row. */
+    private function addCategoryCounts(array $rows, ?object $space, string $module): void
+    {
+        if (!$rows) return;
         $db = $this->db();
-        $count = $this->filterCourseCategories($contents, $db->table('category_ids')->select('id'));
-        return $db->query()->selectRaw(
-            '(WITH category_ids AS MATERIALIZED ('.$ids->toSql().') '.$count->toSql().')',
-            array_merge($ids->getBindings(), $count->getBindings())
-        );
+        $academy = $module === 'academy';
+        $items = $this->scoped('contents', $space)->select('space_id', 'id', 'category_id');
+        if ($academy) {
+            // A course can have both a legacy category and additional topics, including the same one.
+            $links = $db->table($this->cmsReadTable('content_categories'))
+                ->whereIntegerInRaw('space_id', $this->cmsSourceScope?->ids() ?? [$space->id ?? -1])
+                ->select('space_id', 'content_id', 'category_id');
+            $linked = $db->query()->fromSub(clone $items, 'course')
+                ->joinSub($links, 'topic', fn ($join) => $join->on('topic.space_id', '=', 'course.space_id')
+                    ->on('topic.content_id', '=', 'course.id'))
+                ->select('course.space_id', 'course.id', 'topic.category_id');
+            $items->unionAll($linked);
+        }
+
+        if ($this->platformCategoryBrowse) {
+            $mapping = $this->platformCategoryBrowse->categoryMappings(!$academy);
+        } else {
+            $parent = $academy ? '' : ', (categories.parent_id)';
+            $mapping = $this->scoped('categories', $space)
+                ->crossJoin($db->raw("lateral (values (categories.id){$parent}) shown(display_id)"))
+                ->whereNotNull('shown.display_id')
+                ->select('categories.space_id as owner_id', 'categories.id as physical_id', 'shown.display_id');
+        }
+
+        $counts = $db->query()->fromSub($items, 'item')
+            ->joinSub($mapping, 'mapped', function ($join): void {
+                $join->on('mapped.physical_id', '=', 'item.category_id');
+                // A platform-scoped course can point directly to a template category.
+                // Effective IDs on a tenant, however, are unique only within its space.
+                if (!$this->platformCategoryBrowse) $join->on('mapped.owner_id', '=', 'item.space_id');
+            })
+            ->whereIntegerInRaw('mapped.display_id', array_column($rows, 'id'))
+            ->select('mapped.display_id')->groupBy('mapped.display_id')
+            ->selectRaw('count(distinct (item.space_id, item.id)) as amount');
+        // Platform rows aggregate physical IDs across the allowed spaces. Site rows stay in one space.
+        if (!$this->platformCategoryBrowse) {
+            $counts->addSelect('mapped.owner_id')->groupBy('mapped.owner_id');
+        }
+        $byCategory = [];
+        foreach ($counts->get() as $count) {
+            $byCategory[$count->owner_id ?? 0][$count->display_id] = (int) $count->amount;
+        }
+        $alias = $academy ? 'course_count' : $module.'_count';
+        foreach ($rows as $row) {
+            $owner = $this->platformCategoryBrowse ? 0 : $row->space_id;
+            $row->{$alias} = $byCategory[$owner][$row->id] ?? 0;
+        }
     }
 
     private function browseCategoryMetadata(?object $space, string $module): Builder

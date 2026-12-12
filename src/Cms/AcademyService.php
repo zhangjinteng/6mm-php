@@ -92,7 +92,8 @@ class AcademyService
         ])->validate();
         if (!in_array($kind, ['courses', 'categories'], true)) $this->fail('不支持的学院数据类型');
         $table = $kind === 'courses' ? 'contents' : 'categories';
-        $query = $this->scoped($table, $this->space());
+        $space = $this->space();
+        $query = $this->scoped($table, $space);
         if (!empty($p['code'])) $query->where('code', 'ilike', '%'.$this->escapeLike(trim($p['code'])).'%');
         if (!empty($p['keyword'])) $query->where($kind === 'courses' ? 'title' : 'name', 'ilike', '%'.$this->escapeLike(trim($p['keyword'])).'%');
         if (isset($p['is_enabled'])) $query->where('is_enabled', (bool) $p['is_enabled']);
@@ -104,18 +105,18 @@ class AcademyService
             if (!empty($p['publish_status'])) $query->where('publish_status', $p['publish_status']);
             if (!empty($p['category_id'])) {
                 $categoryIds = $this->platformCategoryBrowse
-                    ? $this->platformCategoryBrowse->physicalIds((int) $p['category_id'], false)
+                    ? $this->platformCategoryBrowse->physicalIds((int) $p['category_id'], false)->pluck('physical.id')->all()
                     : [(int) $p['category_id']];
-                $this->filterCourseCategories($query, $categoryIds);
+                $this->filterCourseCategories($query, $categoryIds, $space);
             }
             if (!empty($p['published_from'])) $query->whereRaw('coalesce(published_at, scheduled_at) >= ?', [$p['published_from']]);
             if (!empty($p['published_to'])) $query->whereRaw('coalesce(published_at, scheduled_at) <= ?', [$p['published_to']]);
         }
         $count = (clone $query)->count();
         $query->select($table.'.*');
-        if ($kind === 'categories') $query->selectRaw('to_json(difficulty_levels) AS difficulty_levels')
-            ->selectSub($this->platformCategoryBrowse ? $this->browseCategoryCount('academy')
-                : $this->activeCategoryCourses()->selectRaw('count(*)'), 'course_count');
+        if ($kind === 'categories') {
+            $query->selectRaw('to_json(difficulty_levels) AS difficulty_levels');
+        }
         if ($kind === 'courses') {
             $categoryTable = $this->cmsReadTable('categories');
             $query->selectRaw("coalesce(
@@ -129,6 +130,7 @@ class AcademyService
         }
         if ($this->recentEditOrder) $this->orderByRecentEdit($query);
         $rows = $query->orderBy('sort_order')->orderByDesc('id')->forPage((int) ($p['page_no'] ?? 1), (int) ($p['page_size'] ?? 20))->get();
+        if ($kind === 'categories') $this->addCategoryCounts($rows->all(), $space, 'academy');
         return ['lists' => $rows->map(function ($row) {
             $data = $this->row($row);
             unset($data['body_html']);
@@ -138,14 +140,15 @@ class AcademyService
 
     private function escapeLike(string $text): string { return str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], $text); }
 
-    private function filterCourseCategories(Builder $query, array|Builder $ids): Builder
+    private function filterCourseCategories(Builder $query, array $ids, ?object $space): void
     {
-        return $query->where(function (Builder $query) use ($ids): void {
-            $query->whereIn('contents.category_id', $ids)->orWhereExists(fn (Builder $links) => $links
-                ->from($this->cmsReadTable('content_categories').' as links')->selectRaw('1')
-                ->whereColumn('links.space_id', 'contents.space_id')
-                ->whereColumn('links.content_id', 'contents.id')->whereIn('links.category_id', $ids));
-        });
+        // Match the pair, not just the course ID: sites may inherit the same template course.
+        $links = $this->db()->table($this->cmsReadTable('content_categories'))
+            ->whereIntegerInRaw('space_id', $this->cmsSourceScope?->ids() ?? [$space->id ?? -1])
+            ->whereIntegerInRaw('category_id', $ids)
+            ->select('space_id', 'content_id');
+        $query->where(fn (Builder $q) => $q->whereIntegerInRaw('contents.category_id', $ids)
+            ->orWhereIn($this->db()->raw('(contents.space_id, contents.id)'), $links));
     }
 
     private function row(object $row): array
@@ -213,7 +216,7 @@ class AcademyService
         });
     }
 
-    /** Shared by the displayed count and deletion guard; legacy and multiple-category links count once. */
+    /** Deletion guard checks both legacy categories and topic links. */
     private function activeCategoryCourses(): Builder
     {
         return $this->db()->table($this->cmsReadTable('contents').' as c')->where('c.module', 'academy')->whereNull('c.deleted_at')

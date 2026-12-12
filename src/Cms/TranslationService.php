@@ -49,15 +49,23 @@ class TranslationService
         }
         $space = $spaceId === null ? null : $this->space($spaceId);
         $targets = $space ? $this->targets($space) : [];
+        $counts = $progress = [];
+        if ($space) {
+            foreach (['content', 'category'] as $kind) {
+                $spec = TranslationCatalog::spec(array_key_first(TranslationCatalog::MODULES), $kind);
+                $counts[$kind] = $this->readEntities($spec, $space)->selectRaw('module, count(*) as n')
+                    ->groupBy('module')->pluck('n', 'module');
+                if ($targets) $progress[$kind] = $this->stats($spec, $kind, $space, $targets);
+            }
+        }
         $modules = [];
         $total = 0;
         $done = 0;
         $languageDone = array_fill_keys($targets, 0);
         foreach (TranslationCatalog::MODULES as $module => [$label, $icon]) {
             foreach (['content', 'category'] as $kind) {
-                $spec = TranslationCatalog::spec($module, $kind);
-                $count = $space ? $this->readEntities($spec, $space, $module)->count() : 0;
-                $stats = $space ? $this->stats($spec, $space, $module, $targets) : ['fields' => 0, 'locales' => []];
+                $count = (int) ($counts[$kind][$module] ?? 0);
+                $stats = $progress[$kind][$module] ?? ['fields' => 0, 'locales' => []];
                 $expected = $stats['fields'] * count($targets);
                 $completed = array_sum($stats['locales']);
                 $modules[] = [
@@ -127,8 +135,9 @@ class TranslationService
         $size = 30;
         $rows = $q->orderBy('sort_order')->orderByDesc('id')->forPage($page, $size)->get()->all();
         $translations = $this->translationRows($spec, (int) $space->id, array_column($rows, 'id'), $this->usesSiteViews($space));
+        $targets = $rows ? $this->targets($space) : [];
         return [
-            'lists' => array_map(fn (object $row): array => $this->summary($spec, $row, $translations, $this->targets($space)), $rows),
+            'lists' => array_map(fn (object $row): array => $this->summary($spec, $row, $translations, $targets), $rows),
             'count' => $count,
             'page_size' => $size,
         ];
@@ -343,11 +352,13 @@ class TranslationService
         return $this->db->table('cms.' . $spec['table'])->where('space_id', $space)->where('module', $module)->whereNull('deleted_at');
     }
 
-    private function readEntities(array $spec, object $space, string $module): Builder
+    private function readEntities(array $spec, object $space, ?string $module = null): Builder
     {
-        return $this->usesSiteViews($space)
-            ? $this->db->table('cms.effective_'.$spec['table'])->where(['space_id'=>$space->id, 'module'=>$module])
-            : $this->entities($spec, (int) $space->id, $module);
+        $query = $this->usesSiteViews($space)
+            ? $this->db->table('cms.effective_'.$spec['table'])
+            : $this->db->table('cms.'.$spec['table'])->whereNull('deleted_at');
+        $query->where('space_id', $space->id);
+        return $module === null ? $query : $query->where('module', $module);
     }
 
     public function entity(array $p, array $spec, bool $lock = false): object
@@ -439,10 +450,11 @@ class TranslationService
             if (trim($source) === '') {
                 continue;
             }
+            $hash = TranslationCatalog::sourceHash($source);
             foreach ($targets as $locale) {
                 $total++;
                 $t = $translations[$row->id][$field][$locale] ?? null;
-                if ($t && $t->status === 'ready' && $t->source_hash === TranslationCatalog::sourceHash($source)) {
+                if ($t && $t->status === 'ready' && $t->source_hash === $hash) {
                     $done++;
                 }
             }
@@ -458,18 +470,60 @@ class TranslationService
         ];
     }
 
-    private function stats(array $spec, object $space, string $module, array $locales): array
+    /** Expand and hash each visible field once, then count ready translations for every module. */
+    private function stats(array $spec, string $kind, object $space, array $locales): array
     {
-        $values = implode(',', array_map(static fn (string $f): string => "('{$f}', e.{$f}::text)", $spec['fields']));
-        $prefix = $this->usesSiteViews($space) ? 'cms.effective_' : 'cms.';
-        $sql = "SELECT e.id, e.space_id, v.field_name, v.source FROM {$prefix}{$spec['table']} e\n            CROSS JOIN LATERAL (VALUES {$values}) v(field_name, source)\n            WHERE e.space_id = ? AND e.module = ? AND e.deleted_at IS NULL AND btrim(coalesce(v.source, '')) <> ''";
-        $fields = (int) $this->db->selectOne("SELECT count(*) as n FROM ({$sql}) f", [$space->id, $module])->n;
-        if (!$locales || !$fields) {
-            return ['fields' => $fields, 'locales' => []];
+        $modules = array_keys(TranslationCatalog::MODULES);
+        $byField = [];
+        foreach ($modules as $module) {
+            foreach (TranslationCatalog::spec($module, $kind)['fields'] as $field) {
+                $byField[$field][] = $module;
+            }
         }
+
+        // Only catalog-defined field names and modules are used to build the field list.
+        $values = [];
+        foreach ($byField as $field => $owners) {
+            $source = "e.{$field}::text";
+            if ($owners !== $modules) {
+                $allowed = implode("','", $owners);
+                $source = "CASE WHEN e.module IN ('{$allowed}') THEN {$source} END";
+            }
+            $values[] = "('{$field}', {$source})";
+        }
+        $fields = implode(',', $values);
+        $effective = $this->usesSiteViews($space);
+        $entities = 'cms.'.($effective ? 'effective_' : '').$spec['table'];
+        // The effective translation views use these same storage keys. Reuse the visible
+        // entity's owner so a site override never falls back to its template's translations.
+        $owner = $effective ? 'e.storage_space_id, e.storage_id' : 'e.space_id as storage_space_id, e.id as storage_id';
+        $matchField = $kind === 'content' ? 'AND t.field_name = f.field_name' : '';
         $marks = implode(',', array_fill(0, count($locales), '?'));
-        $join = $spec['fk'] === 'content_id' ? 'AND t.field_name=f.field_name' : '';
-        $rows = $this->db->select("SELECT t.locale,count(*) as n FROM ({$sql}) f\n            JOIN {$prefix}{$spec['translations']} t ON t.space_id=f.space_id AND t.{$spec['fk']}=f.id {$join}\n            WHERE t.locale IN ({$marks}) AND t.status='ready'\n            AND t.source_hash=encode(sha256(convert_to(f.source,'UTF8')),'hex') GROUP BY t.locale", array_merge([$space->id, $module], $locales));
-        return ['fields' => $fields, 'locales' => array_column($rows, 'n', 'locale')];
+        $sql = "WITH fields AS MATERIALIZED (
+                    SELECT e.module, {$owner}, v.field_name,
+                           encode(sha256(convert_to(v.source, 'UTF8')), 'hex') AS source_hash
+                    FROM {$entities} e
+                    CROSS JOIN LATERAL (VALUES {$fields}) v(field_name, source)
+                    WHERE e.space_id = ? AND e.deleted_at IS NULL AND btrim(coalesce(v.source, '')) <> ''
+                )
+                SELECT module, NULL::text AS locale, count(*) AS n FROM fields GROUP BY module
+                UNION ALL
+                SELECT f.module, t.locale, count(*) AS n
+                FROM fields f JOIN cms.{$spec['translations']} t
+                  ON t.space_id = f.storage_space_id AND t.{$spec['fk']} = f.storage_id {$matchField}
+                 AND t.source_hash = f.source_hash
+                WHERE t.locale IN ({$marks}) AND t.status = 'ready'
+                GROUP BY f.module, t.locale";
+
+        $stats = [];
+        foreach ($this->db->select($sql, [$space->id, ...$locales]) as $row) {
+            $stats[$row->module] ??= ['fields' => 0, 'locales' => []];
+            if ($row->locale === null) {
+                $stats[$row->module]['fields'] = (int) $row->n;
+            } else {
+                $stats[$row->module]['locales'][$row->locale] = (int) $row->n;
+            }
+        }
+        return $stats;
     }
 }
