@@ -338,7 +338,7 @@ final class DomainBindings
             $this->table('wl_sites')->select('site_id')->where('tenant_id',$website->tenant_id));
         if ((clone $published)->whereNotIn('domain',$names)
             ->where(fn($q)=>$q->where('domain',$zone)->orWhere('domain','like','%.'.$zone))
-            ->whereNotIn('domain',(clone $websites)->where('dns_zone','<>',$zone)->select('domain'))->exists()) return;
+            ->whereNotIn('domain',(clone $owned)->where('dns_zone','<>',$zone)->select('domain'))->exists()) return;
 
         $services = (clone $owned)->where('dns_zone',$zone)->whereIn('domain',$names)->whereIn('domain_role',['api','ws'])
             ->whereNotIn('status',['deleting','cleanup_paused'])->orderBy('domain')->lockForUpdate()->get();
@@ -365,36 +365,126 @@ final class DomainBindings
             ->where('next_check_at','>',$now)->update(['last_error'=>null,'next_check_at'=>$now,'updated_at'=>$now]);
     }
 
-    /** Called inside the existing ordinary brand save transaction, NOT the trusted lifecycle publisher. */
-    public function guardSave(array $input): void
+    /** The editor may select websites only. The revision still covers the entire gateway set. */
+    public function websiteDetail(array $detail): array
+    {
+        foreach ($detail['sites'] as &$site) {
+            $services = $this->services((int)$detail['tenant_id'], (int)$site['site_id'])->pluck('domain')->all();
+            $site['domains'] = array_values(array_filter($site['domains'], fn($r)=>!in_array($r['domain'],$services,true)));
+        }
+        return $detail;
+    }
+
+    /** Ordinary brand saves must preserve the server-owned gateway aliases. */
+    public function guardSave(array $input): array
     {
         $this->publicationLock();
         $site=(int)$input['site_id']; $this->site((int)$input['tenant_id'],$site);
         $current=$this->table('wl_site_domains')->where('site_id',$site)->pluck('domain')->all();
-        $wanted=array_column(DomainConfigValidator::normalize($input['domains'], $current === []),'domain');
+        $desired=DomainConfigValidator::normalize($input['domains'], $current === []);
+        $services=$this->services((int)$input['tenant_id'],$site)->whereIn('domain',$current)->pluck('domain')->all();
+        foreach ($desired as $row) {
+            if ($row['is_primary'] && in_array($row['domain'],$services,true)) $this->fail('API/WS 不能设为主域名');
+        }
+        $wanted=array_column($desired,'domain');
         if (array_diff($wanted,$current)) $this->fail('请在域名接入中验证新域名');
-        $removed=array_diff($current,$wanted);
+        $removed=array_diff($current,$wanted,$services);
         if ($removed && $this->live()->where('site_id',$site)->whereIn('domain',$removed)->exists()) $this->fail('请使用解绑操作移除该域名');
+        foreach (array_diff($services,$wanted) as $host) $desired[]=['domain'=>$host,'is_primary'=>false];
+        $input['domains']=$desired;
+        return $input;
     }
 
-    /** Reuse the application's existing first publication, authorization, snapshot and audit pipeline. */
-    public function publishInput(object $b,bool $add): array
+    /** Merge only verified aliases owned by this site. Legacy sites may not have managed services. */
+    private function includeServices(object $website, array $rows): array
     {
-        $this->site((int)$b->tenant_id,(int)$b->site_id);
-        $rows=$this->table('wl_site_domains')->where('site_id',$b->site_id)->orderBy('domain')->get(['domain','is_primary'])
+        if (empty($website->dns_zone) || $this->isServiceName($website)) return $rows;
+        $companions = $this->companions($website,true);
+        if (!array_filter(array_column($companions,'binding'))) return $rows;
+        foreach ($companions as $role=>$item) {
+            $binding=$item['binding'];
+            if ($item['status']!=='active' || ($binding && ((int)$binding->site_id!==(int)$website->site_id
+                || $binding->dns_zone!==$website->dns_zone || $binding->domain_role!==$role))) {
+                $this->fail('关联域名 '.$item['domain'].' 尚未就绪或不属于本站');
+            }
+            if (!in_array($item['domain'],array_column($rows,'domain'),true)) {
+                if (!$binding) $this->fail('域名无法重复绑定');
+                $rows[]=['domain'=>$item['domain'],'is_primary'=>false];
+            }
+        }
+        return $rows;
+    }
+
+    private function withoutWebsite(object $website, array $rows, ?string $replacement): array
+    {
+        $zone=$website->dns_zone;
+        $services=$this->services((int)$website->tenant_id,(int)$website->site_id)->get(['domain','dns_zone']);
+        $others=array_diff(array_column($rows,'domain'),[$website->domain],$services->pluck('domain')->all());
+        $zones=$this->websites((int)$website->tenant_id,(int)$website->site_id)
+            ->whereIn('domain',$others)->pluck('dns_zone','domain');
+        $remove=[$website->domain];
+        // Respect delegated zones; fall back to suffix matching only for legacy website rows.
+        $shared=false;
+        foreach ($others as $host) {
+            if ($zones->has($host) ? $zones[$host]===$zone : ($host===$zone || str_ends_with($host,'.'.$zone))) {
+                $shared=true;
+                break;
+            }
+        }
+        if (!$shared) $remove=array_merge($remove,$services->where('dns_zone',$zone)->pluck('domain')->all());
+        $rows=array_values(array_filter($rows,fn($row)=>!in_array($row['domain'],$remove,true)));
+        if ($replacement!==null) {
+            if (!in_array($replacement,$others,true)) $this->fail('请选择已启用的网站域名');
+            foreach ($rows as &$row) $row['is_primary']=$row['domain']===$replacement;
+        }
+        if ($rows && !array_filter($rows,fn($row)=>$row['is_primary'])) $this->fail('请先将其他已启用域名设为主域名，再解绑');
+        return $rows;
+    }
+
+    /** Only add missing aliases to already-published active websites. Never schedule DNS/CDN work. */
+    public function republishServices(int $tenant, int $site, ?callable $save = null): array
+    {
+        return $this->db->transaction(function () use ($tenant,$site,$save) {
+            if ($save) $this->publicationLock();
+            $input=$this->currentPublication($tenant,$site);
+            if (!$input['expected_config_version']) $this->fail('站点尚未发布');
+            $published=array_column($input['domains'],'domain');
+            $websites=$this->websites($tenant,$site)->where('status','active')->whereIn('domain',$published)->get();
+            foreach ($websites->unique('dns_zone') as $website) {
+                $input['domains']=$this->includeServices($website,$input['domains']);
+            }
+            $missing=array_values(array_diff(array_column($input['domains'],'domain'),$published));
+            if ($missing && $save) $save($input);
+            return $missing;
+        });
+    }
+
+    private function currentPublication(int $tenant, int $site): array
+    {
+        $this->site($tenant,$site);
+        $rows=$this->table('wl_site_domains')->where('site_id',$site)->orderBy('domain')->get(['domain','is_primary'])
             ->map(fn($r)=>['domain'=>$r->domain,'is_primary'=>(bool)$r->is_primary])->all();
         // Match DomainConfigStore's byte-wise revision order regardless of database collation.
         usort($rows,static fn($a,$b)=>strcmp($a['domain'],$b['domain']));
         $revision=hash('sha256',json_encode($rows,JSON_THROW_ON_ERROR));
+        $version=$this->table('wl_site_config_snapshots')->where('site_id',$site)->max('config_version');
+        return ['tenant_id'=>(string)$tenant,'site_id'=>(string)$site,'expected_revision'=>$revision,
+            'expected_config_version'=>(string)($version??0),'domains'=>$rows];
+    }
+
+    public function publishInput(object $b,bool $add,?string $replacement=null): array
+    {
+        if (($b->domain_role ?? 'website')!=='website') $this->fail('请通过网站域名发布 API/WS');
+        $input=$this->currentPublication((int)$b->tenant_id,(int)$b->site_id);
+        $rows=$input['domains'];
         if ($add) {
             if (!in_array($b->domain,array_column($rows,'domain'),true)) $rows[]=['domain'=>$b->domain,'is_primary'=>!$rows];
+            $rows=$this->includeServices($b,$rows);
         } else {
-            foreach ($rows as $r) if ($r['domain']===$b->domain && $r['is_primary']) $this->fail('请先将其他已启用域名设为主域名，再解绑');
-            $rows=array_values(array_filter($rows,fn($r)=>$r['domain']!==$b->domain));
+            $rows=$this->withoutWebsite($b,$rows,$replacement);
         }
-        $version=$this->table('wl_site_config_snapshots')->where('site_id',$b->site_id)->max('config_version');
-        return ['tenant_id'=>(string)$b->tenant_id,'site_id'=>(string)$b->site_id,'expected_revision'=>$revision,
-            'expected_config_version'=>(string)($version??0),'domains'=>$rows];
+        $input['domains']=$rows;
+        return $input;
     }
 
     private function due()

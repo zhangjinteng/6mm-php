@@ -231,7 +231,18 @@ $w->sweep(function($action,$row)use($ws) {
 },$pub,$never);
 $group()->where('domain',$domain)->update(['next_check_at'=>'2000-01-01']);
 $w->sweep($never,$pub,$never);
-check($db->table('wl_site_domains')->where('site_id',60)->pluck('domain')->all()===[$domain],'only the website is published to website snapshots');
+$publishedHosts=fn()=>$db->table('wl_site_domains')->where('site_id',60)->orderBy('domain')->pluck('domain')->all();
+$firstGroup=[$domain,'api.batch.example.com','ws.batch.example.com'];
+sort($firstGroup);
+check($publishedHosts()===$firstGroup,'publish website and gateway aliases together');
+$editor=['tenant_id'=>6,'site_id'=>60,'domains'=>[['domain'=>$domain,'is_primary'=>true]]];
+$guarded=$db->transaction(fn()=>$p->guardSave($editor));
+check(count($guarded['domains'])===3,'saving website settings retains services');
+$detail=$w->websiteDetail(['tenant_id'=>6,'sites'=>[$guarded]]);
+check($detail['sites'][0]['domains']===$editor['domains'],'only website is selectable');
+$guarded['domains'][0]['is_primary']=false;
+$guarded['domains'][1]['is_primary']=true;
+denied(fn()=>$db->transaction(fn()=>$w->guardSave($guarded)));
 $services = fn()=>array_values(array_filter($p->listing(6,60),fn($row)=>isset($row['role'])));
 check(array_column($services(),'role')===['api','ws'],'active service domains are independent list rows in both apps');
 check(array_column(array_filter($w->listing(6,60),fn($row)=>isset($row['role'])),'role')===['api','ws'],'Agent sees the same service rows');
@@ -251,7 +262,9 @@ $dns->checked=[];
 $p->verify(6,60,11,'b.batch.example.com');
 check($group()->count()===4 && $dns->checked===['b.batch.example.com'],'reuse skips already-bound companions');
 $p->sweep(function($action,$row) { check($row->domain==='b.batch.example.com','no duplicate companion create'); return ['status'=>'active','tenantId'=>'mock-b']; },$pub,$never);
+check(count($publishedHosts())===4,'shared aliases published once');
 $p->remove(6,60,11,'b.batch.example.com',$pub);
+check($publishedHosts()===$firstGroup,'unbinding one website keeps published aliases');
 check($group()->whereIn('domain_role',['api','ws'])->where('status','active')->count()===2,'unlinking a website keeps live service aliases');
 $db->table('wl_site_domains')->insert(['site_id'=>60,'domain'=>'other.example.org','is_primary'=>false]);
 $other = ['binding_id'=>'other-zone-api','tenant_id'=>6,'site_id'=>60,'domain'=>'api.other.example.org',
@@ -260,9 +273,10 @@ $rows->insert($other);
 $wsState = fn()=> $group()->where('binding_id',$ws->binding_id);
 $wsId = $wsState()->value('cloudfront_tenant_id');
 $wsState()->update(['status'=>'creating','cloudfront_tenant_id'=>null]);
-$removeWebsite = function($binding,$add) use($db,$domain) {
-    check(!$add && $binding->domain===$domain,'only the website is unpublished');
-    $db->table('wl_site_domains')->where('site_id',60)->where('domain',$domain)->delete();
+$removeWebsite = function($binding,$add) use($p,$db) {
+    $input=$p->publishInput($binding,$add,'other.example.org');
+    $db->table('wl_site_domains')->where('site_id',60)->delete();
+    foreach ($input['domains'] as $row) $db->table('wl_site_domains')->insert($row+['site_id'=>60]);
 };
 denied(fn()=>$w->remove(6,60,12,$domain,$removeWebsite));
 check($db->table('wl_site_domains')->where('domain',$domain)->exists()

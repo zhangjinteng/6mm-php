@@ -110,12 +110,13 @@ final class DomainConfigStore
         });
     }
 
-    public function save(array $input, int $operatorId, callable $audit, string $actorType = 'platform', bool $lastUnbind = false): array
+    public function save(array $input, int $operatorId, callable $audit, string $actorType = 'platform', bool $lastUnbind = false,
+        bool $bindingOnly = false): array
     {
         if ($operatorId <= 0 || !in_array($actorType, ['platform', 'white_label'], true)) throw new \InvalidArgumentException('Invalid brand actor');
         if (!is_string($input['expected_revision'] ?? null) || !preg_match('/^[a-f0-9]{64}$/D', $input['expected_revision'])) $this->reject('域名版本参数不正确');
         $desired = DomainConfigValidator::normalize($input['domains'] ?? null, true);
-        return $this->db->transaction(function () use ($input, $operatorId, $desired, $audit, $actorType, $lastUnbind): array {
+        return $this->db->transaction(function () use ($input, $operatorId, $desired, $audit, $actorType, $lastUnbind, $bindingOnly): array {
             $writer = $this->writer();
             $writer->lock();
             $site = $this->table('wl_sites')->where('tenant_id', $input['tenant_id'])
@@ -123,7 +124,8 @@ final class DomainConfigStore
             if (!$site || (string)$site->site_id !== (string)$input['site_id']) $this->reject('站点不属于当前白标或已不存在');
             $timestamp = CarbonImmutable::now()->format('Y-m-d H:i:s.uP');
             $current = $this->domains((string) $site->site_id);
-            if ($desired === [] && $current !== [] && (!$lastUnbind || count($current) !== 1)) {
+            if ($desired === [] && $current !== [] && (!$lastUnbind
+                || !$writer->isLastWebsite((int)$site->tenant_id, (int)$site->site_id, array_column($current, 'domain')))) {
                 $this->reject('移除最后一个域名需要单独确认解绑');
             }
             $beforeBrand = $this->assets()->read((string)$site->site_id, $lastUnbind);
@@ -181,8 +183,10 @@ final class DomainConfigStore
                     'publication_version'=>(string)$this->table('wl_site_config_publications')->max('publication_version'),
                     'config_version'=>(string)$version, 'snapshot_version'=>(string)$version];
             } else {
+                $preserveConfig = $lastUnbind || (($current === [] || ($bindingOnly && $current !== $desired))
+                    && $beforeBrand === $desiredBrand);
                 $result = $writer->append((int)$site->tenant_id, (int)$site->site_id, $version, $operatorId, $actor, $reason,
-                    $email, $lastUnbind, $lastUnbind || ($current === [] && $beforeBrand === $desiredBrand) ? $desiredBrand : null);
+                    $email, $lastUnbind, $preserveConfig ? $desiredBrand : null);
             }
             if ($current !== $desired || $result['changed'] || $beforeBrand !== $desiredBrand) {
                 $audit(['tenant_id'=>(string)$site->tenant_id,'site_id'=>(string)$site->site_id,'before'=>$current,'after'=>$desired,

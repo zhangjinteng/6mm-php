@@ -100,6 +100,24 @@ final class ConfigSnapshotWriter
         return $domains;
     }
 
+    /** A confirmed last website may include its managed gateway aliases, never another website. */
+    public function isLastWebsite(int $tenant, int $site, array $names): bool
+    {
+        if (count($names) === 1) return true;
+        if (!$names || count($names) > 3) return false;
+        $bindings = $this->siteRows('wl_domain_bindings', $site)->where('tenant_id', $tenant)
+            ->whereIn('domain', $names)->where('status', '<>', 'deleted')->get(['domain','domain_role','dns_zone']);
+        $websites = $bindings->where('domain_role', 'website');
+        if ($bindings->count() !== count($names) || $websites->count() !== 1) return false;
+        $zone = $websites->first()->dns_zone;
+        foreach ($bindings as $binding) {
+            if ($binding->domain_role === 'website') continue;
+            if ($binding->dns_zone !== $zone || !in_array($binding->domain_role, ['api','ws'], true)
+                || $binding->domain !== $binding->domain_role.'.'.$zone) return false;
+        }
+        return true;
+    }
+
     /** Caller must acquire lock() BEFORE staging any changes in this transaction. */
     public function append(int $tenant, int $site, int $expected, int $operator, string $actor, string $reason, ?EmailPublication $emailPublication = null,
         bool $lastUnbind = false, ?array $bindingBrand = null): array
@@ -117,17 +135,20 @@ final class ConfigSnapshotWriter
         $availability = $old && $old->status !== $status;
         // First publication may precede domain binding; removing existing domains
         // still requires the explicit last-unbind workflow.
-        $domains = $this->domains($site, $old === null || $old->domains === [] || ($lastUnbind && count($old->domains) === 1));
-        if ($lastUnbind || ($bindingBrand !== null && $old && $old->domains === [] && $domains !== [] && !$emailPublication)) {
-            if (!$old || $emailPublication || ($lastUnbind && (count($old->domains) !== 1 || $domains !== []))) {
+        $validRemoval = $lastUnbind && $old && $this->isLastWebsite($tenant, $site, $old->domains);
+        $domains = $this->domains($site, $old === null || $old->domains === [] || $validRemoval);
+        if ($lastUnbind || ($bindingBrand !== null && $old && $domains !== [] && !$emailPublication)) {
+            if (!$old || $emailPublication || ($lastUnbind && (!$validRemoval || $domains !== []))) {
                 $this->fail('域名变更与已发布快照不一致');
             }
             // Binding transitions must not publish drafts, initialize defaults or drop fields from newer producers.
             $next = clone $old;
             $next->domains = $domains;
+            $payload = $this->json($next);
+            if (strlen($payload) > 1048576) $this->fail('站点配置超过容量限制');
             $version = $this->allocatePublication($previous, $actor, $reason);
             return $this->storeSnapshot($tenant, $site, $previous, $version, $operator, $actor, $reason,
-                $this->emailReferences()->schemaVersion($old), $this->json($next), $domains, true, $bindingBrand);
+                $this->emailReferences()->schemaVersion($old), $payload, $domains, true, $bindingBrand);
         }
         $modules = $this->siteRows('wl_site_modules', $site)->where('enabled', true)->distinct()->orderBy('module_code')->pluck('module_code')->all();
         sort($modules, SORT_STRING);
