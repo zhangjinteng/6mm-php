@@ -16,6 +16,8 @@ final class HedgingMonitorQueryService
         'global_off' => '总开关已关闭',
         'symbol_off' => '币种已关闭',
         'account_unavailable' => '账户不可用',
+        'api_domain_missing' => '未绑定API域名',
+        'api_domain_pending' => 'API域名未生效',
         'observing' => '观察中',
         'data_stale' => '数据已过期',
         'open_required' => '待首次对冲',
