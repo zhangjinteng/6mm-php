@@ -81,14 +81,33 @@ trait HasCmsSourceScope
     private function addCategoryCounts(array $rows, ?object $space, string $module): void
     {
         if (!$rows) return;
-        $db = $this->db();
         $academy = $module === 'academy';
+        $counts = $this->categoryCounts(array_column($rows, 'id'), $space, $academy);
+        $byCategory = [];
+        foreach ($counts as $count) {
+            $byCategory[$count->owner_id ?? 0][$count->display_id] = (int) $count->amount;
+        }
+        $alias = $academy ? 'course_count' : $module.'_count';
+        foreach ($rows as $row) {
+            $owner = $this->platformCategoryBrowse ? 0 : $row->space_id;
+            $row->{$alias} = $byCategory[$owner][$row->id] ?? 0;
+        }
+    }
+
+    private function categoryCounts(array $categoryIds, ?object $space, bool $academy): iterable
+    {
+        $db = $this->db();
         $items = $this->scoped('contents', $space)->select('space_id', 'id', 'category_id');
         if ($academy) {
             // A course can have both a legacy category and additional topics, including the same one.
             $links = $db->table($this->cmsReadTable('content_categories'))
                 ->whereIntegerInRaw('space_id', $this->cmsSourceScope?->ids() ?? [$space->id ?? -1])
                 ->select('space_id', 'content_id', 'category_id');
+            if ($this->cmsEffectiveReads) {
+                $categories = $this->scoped('categories', $space)->select('space_id', 'id')
+                    ->whereIntegerInRaw('id', $categoryIds);
+                return $this->tenantAcademyCounts($items, $links, $categories);
+            }
             $linked = $db->query()->fromSub(clone $items, 'course')
                 ->joinSub($links, 'topic', fn ($join) => $join->on('topic.space_id', '=', 'course.space_id')
                     ->on('topic.content_id', '=', 'course.id'))
@@ -113,22 +132,34 @@ trait HasCmsSourceScope
                 // Effective IDs on a tenant, however, are unique only within its space.
                 if (!$this->platformCategoryBrowse) $join->on('mapped.owner_id', '=', 'item.space_id');
             })
-            ->whereIntegerInRaw('mapped.display_id', array_column($rows, 'id'))
+            ->whereIntegerInRaw('mapped.display_id', $categoryIds)
             ->select('mapped.display_id')->groupBy('mapped.display_id')
             ->selectRaw('count(distinct (item.space_id, item.id)) as amount');
         // Platform rows aggregate physical IDs across the allowed spaces. Site rows stay in one space.
         if (!$this->platformCategoryBrowse) {
             $counts->addSelect('mapped.owner_id')->groupBy('mapped.owner_id');
         }
-        $byCategory = [];
-        foreach ($counts->get() as $count) {
-            $byCategory[$count->owner_id ?? 0][$count->display_id] = (int) $count->amount;
-        }
-        $alias = $academy ? 'course_count' : $module.'_count';
-        foreach ($rows as $row) {
-            $owner = $this->platformCategoryBrowse ? 0 : $row->space_id;
-            $row->{$alias} = $byCategory[$owner][$row->id] ?? 0;
-        }
+        return $counts->get();
+    }
+
+    private function tenantAcademyCounts(Builder $courses, Builder $links, Builder $categories): array
+    {
+        // Expand each effective view once, after applying the authenticated space and page filters.
+        // Keep the effective IDs: an inherited course and a local topic can have different storage owners.
+        return $this->db()->select(<<<SQL
+            WITH courses AS MATERIALIZED ({$courses->toSql()}),
+                 links AS MATERIALIZED ({$links->toSql()}),
+                 topics AS MATERIALIZED ({$categories->toSql()}),
+                 edges AS (
+                     SELECT space_id, id, category_id FROM courses
+                     UNION ALL
+                     SELECT c.space_id, c.id, l.category_id
+                     FROM courses c JOIN links l ON l.space_id = c.space_id AND l.content_id = c.id
+                 )
+            SELECT t.space_id AS owner_id, t.id AS display_id, count(DISTINCT (e.space_id, e.id)) AS amount
+            FROM topics t JOIN edges e ON e.space_id = t.space_id AND e.category_id = t.id
+            GROUP BY t.space_id, t.id
+            SQL, [...$courses->getBindings(), ...$links->getBindings(), ...$categories->getBindings()]);
     }
 
     private function browseCategoryMetadata(?object $space, string $module): Builder
