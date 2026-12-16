@@ -52,6 +52,20 @@ $pub=function($b,$add) use($p,$db) {
 $never=fn()=>throw new RuntimeException('unexpected invocation');
 check($p->listing(1,10)===[],'no legacy markers');
 denied(fn()=>$w->listing(1,20)); denied(fn()=>$p->prepare(1,10,9,'elsewhere.example'));
+foreach (['platform','white_label'] as $actor) {
+    check(!(new DomainBindings($db,$dns,$actor,''))->allowsRootDomains(),'apex is off by default');
+    denied(fn()=>(new DomainBindings($db,$dns,$actor,''))->prepare(1,10,9,'example.com'));
+    check($rows->count()===0,'disabled apex must not reserve the website or companions');
+    $enabled = new DomainBindings($db,$dns,$actor,'',true);
+    check($enabled->allowsRootDomains(),'configured apex support is reported');
+    $db->beginTransaction();
+    try {
+        $enabled->prepare(1,10,9,'example.com');
+        check($db->table('wl_domain_bindings')->where('domain','example.com')->value('domain_role') === 'website',
+            'enabled apex can be reserved as a website');
+        check($rows->count()===3,'apex and its two companions use existing quota logic');
+    } finally { $db->rollBack(); }
+}
 foreach (['api','ws'] as $role) $rows->insert(['binding_id'=>'old-'.$role,'tenant_id'=>1,'site_id'=>10,
     'domain'=>$role.'.example.com','dns_zone'=>'example.com','domain_role'=>$role,'status'=>'active']);
 $w->prepare(1,10,9,'Shop.Example.com.'); $p->prepare(1,10,9,$domain);

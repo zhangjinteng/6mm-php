@@ -15,7 +15,7 @@ final class DomainBindings
     private const RETRY_STATES = ['creating','provisioning','pending_validation','deploying','publishing','deleting'];
 
     public function __construct(private ConnectionInterface $db, private BindingDns $dns, private string $actor,
-        private string $prefix = 'control_plane.') {}
+        private string $prefix = 'control_plane.', private bool $apexReady = false) {}
     private function table(string $table) { return $this->db->table($this->prefix.$table); }
     private function rows() { return $this->table('wl_domain_bindings'); }
     private function live() { return $this->rows()->where('status','<>','deleted'); }
@@ -130,6 +130,11 @@ final class DomainBindings
         return ['used'=>$this->used($tenant), 'limit'=>$this->tenantLimit($tenant, false)];
     }
 
+    public function allowsRootDomains(): bool
+    {
+        return $this->apexReady;
+    }
+
     public function setLimit(int $tenant, int $site, int $limit, callable $audit): void
     {
         if ($this->actor !== 'platform' || $limit < 1 || $limit > 20) $this->fail('无权调整配额或配额超出范围');
@@ -200,6 +205,7 @@ final class DomainBindings
             $this->site($tenant,$site);
             $existing = $this->websites($tenant,$site)->where('domain',$domain)->first();
             if ($existing && $existing->status !== 'waiting_for_dns') return;
+            if ($domain === $zone && !$this->allowsRootDomains()) $this->fail('暂不支持根域名的添加');
             if ($existing) {
                 if (!$this->isServiceName($existing)) $this->reserveCompanions($existing,$operator);
                 return;
