@@ -39,7 +39,7 @@ $dns=new class implements BindingDns {
     public function verify(object $b,bool $ownershipOnly=false):void {
         if ($ownershipOnly) return;
         $this->checked[] = $b->domain;
-        if (!$this->ready || $b->domain === $this->missing) throw new DomainConfigException('missing routing record');
+        if (!$this->ready || $b->domain === $this->missing) throw new DomainConfigException('missing routing record',DomainDns::ROUTING_PENDING);
     }
 };
 $p=new DomainBindings($db,$dns,'platform',''); $w=new DomainBindings($db,$dns,'white_label','');
@@ -73,7 +73,8 @@ $website=fn()=>$db->table('wl_domain_bindings')->where('domain',$domain)->where(
 $id=$website()->value('binding_id'); check($website()->count()===1,'dedup across apps'); denied(fn()=>$p->prepare(2,20,8,$domain));
 $p->verifyOwnership(1,10,$domain);
 check($w->listing(1,10)[0]['ownershipVerified'] && $website()->value('status')==='waiting_for_dns','TXT verification resumes across hosts without scheduling Lambda');
-denied(fn()=>$p->verify(1,10,9,$domain)); check($p->sweep($never,$never,$never)===0,'no AWS before routing proof');
+$p->verify(1,10,9,$domain);
+check($p->listing(1,10)[0]['dnsAutoChecking'] && $p->sweep($never,$never,$never)===0,'no AWS before routing proof');
 denied(fn()=>$db->transaction(fn()=>$p->guardSave(['tenant_id'=>1,'site_id'=>10,'domains'=>[['domain'=>$domain,'is_primary'=>true]]])));
 $dns->ready=true; $w->verify(1,10,9,$domain);
 $w->sweep(fn()=>throw new RuntimeException('timeout'),$pub,static fn()=>null);
@@ -206,13 +207,36 @@ try { $w->prepare(7,70,12,'other.batch.example.com'); throw new LogicException('
 catch(DomainConfigException $e) { check($e->getMessage()==='域名无法重复绑定','foreign service hostname conflicts'); }
 check(!$db->table('wl_domain_bindings')->where('tenant_id',7)->exists(),'conflict reserves no website');
 
-$dns->missing = 'ws.batch.example.com';
+$dns->missing = $domain;
 $p->verifyOwnership(6,60,$domain);
-denied(fn()=>$p->verify(6,60,11,$domain));
-check($group()->whereNotNull('next_check_at')->count()===0 && $p->sweep($never,$never,$never,$never)===0,'one missing DNS record schedules nothing');
+$p->verify(6,60,11,$domain);
+check(array_column($w->listing(6,60)[0]['dnsRecords'],'verified')===[false,true,true],'missing website does not hide verified API/WS');
+$job = fn()=>$group()->where('domain',$domain);
+check($group()->whereNotNull('next_check_at')->count()===1 && $p->sweep($never,$never,$never,$never)===0,'only website schedules DNS');
+foreach ([0=>30,300=>60,900=>120,1800=>300,3600=>0] as $elapsed=>$delay) {
+    $job()->update(['next_check_at'=>'2000-01-01','upstream_details'=>json_encode(['ownershipVerified'=>true,'dnsStartedAt'=>time()-$elapsed])]);
+    $w->sweepDns($never);
+    check($job()->value('next_check_at')==='2000-01-01','other actor cannot claim DNS');
+    check($p->sweep($never,$never,$never,$never)===0,'due DNS cannot reach Lambda');
+    $p->sweepDns($never);
+    $next=$job()->value('next_check_at');
+    check($delay ? abs(strtotime($next)-time()-$delay)<=1 : !$next && $w->listing(6,60)[0]['dnsCheckExpired'],'DNS interval '.$elapsed);
+}
+$dns->missing = 'ws.batch.example.com';
+$w->verify(6,60,12,$domain);
+check(array_column($p->listing(6,60)[0]['dnsRecords'],'verified')===[true,true,false] && $job()->value('next_check_at'),'manual check restarts after expiry');
+$db->beginTransaction();
+try {
+    $job()->update(['next_check_at'=>'2000-01-01']);
+    $w->remove(6,60,12,$domain,$never);
+    $dns->checked=[];
+    $w->sweepDns($never);
+    check(!$dns->checked && !$group()->whereNotNull('next_check_at')->exists(),'cancel stops scheduled DNS');
+} finally { $db->rollBack(); }
 $dns->missing = null;
 $dns->checked = [];
-$w->verify(6,60,12,$domain);
+$job()->update(['next_check_at'=>'2000-01-01']);
+$w->sweepDns($never);
 check($dns->checked===[$domain,'api.batch.example.com','ws.batch.example.com'],'all necessary hosts checked before queueing');
 check($group()->where('actor_type','white_label')->where('status','creating')->count()===3,'three jobs released together');
 

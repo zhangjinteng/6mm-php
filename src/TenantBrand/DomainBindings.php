@@ -169,7 +169,16 @@ final class DomainBindings
                 }
             }
             $related = array_filter(array_column($companions,'binding'));
+            if ($waiting) {
+                foreach ($records as $index=>$record) {
+                    if ($record['type'] !== 'TXT') {
+                        $records[$index]['verified'] = in_array($record['name'],$details['verifiedHosts'] ?? [],true);
+                    }
+                }
+            }
             return ['domain'=>$b->domain,'status'=>$waiting && !$records ? 'waiting_for_platform_ips' : $b->status,
+                'dnsAutoChecking'=>$waiting && $b->next_check_at !== null,
+                'dnsCheckExpired'=>$waiting && !empty($details['dnsCheckExpired']),
                 'ownershipVerified'=>!empty($details['ownershipVerified']) || in_array($b->status, ['creating','provisioning','pending_validation','deploying','publishing','active','certificate_error'],true),
                 'progress'=>(object)array_intersect_key($details,array_flip(['certificateStatus','deploymentStatus','domainStatus'])),
                 'dnsRecords'=>$records,'error'=>$b->last_error ?: collect($related)->first(fn($r)=>$r->last_error !== null)?->last_error,
@@ -238,30 +247,55 @@ final class DomainBindings
 
     public function verify(int $tenant,int $site,int $operator,string $domain): void
     {
+        $this->checkRouting($tenant,$site,$operator,DomainDns::normalize($domain));
+    }
+
+    private function checkRouting(int $tenant,int $site,int $operator,string $host,?object $scheduled=null): void
+    {
         $this->site($tenant,$site);
-        $host = DomainDns::normalize($domain);
-        $eligible = $this->db->transaction(function() use ($tenant,$site,$operator,$host) {
+        $eligible = $this->db->transaction(function() use ($tenant,$site,$operator,$host,$scheduled) {
             $this->publicationLock();
-            $b = $this->websites($tenant,$site)->where('domain',$host)->first();
+            $b = $this->websites($tenant,$site)->where('domain',$host)->lockForUpdate()->first();
+            if ($scheduled && (!$b || $b->binding_id !== $scheduled->binding_id || $b->actor_type !== $this->actor
+                || !$b->next_check_at || strtotime($b->next_check_at)>time())) return [];
             if (!$b) $this->fail('绑定不存在');
             if ($b->status !== 'waiting_for_dns') return [];
+            if ($b->lease_id && strtotime($b->next_check_at)>time()) return [];
             $related = $this->isServiceName($b) ? [] : $this->reserveCompanions($b,$operator);
+            $b->lease_id = (string)Str::uuid();
+            $this->rows()->where('binding_id',$b->binding_id)->update(['lease_id'=>$b->lease_id,'next_check_at'=>$this->now(180)]);
             return $this->pendingGroup($b,$related);
         });
         if (!$eligible) return;
-        foreach ($eligible as $binding) {
-            try {
-                $this->dns->verify($binding);
-            } catch (DomainConfigException $error) {
-                throw new DomainConfigException($binding->domain.'：'.$error->getMessage(),0,$error);
+        $website = $eligible[0];
+        $details = json_decode((string)$website->upstream_details,true) ?: [];
+        $verified = [];
+        $pending = false;
+        try {
+            foreach ($eligible as $binding) {
+                try {
+                    $this->dns->verify($binding);
+                    foreach ($this->dns->records($binding) as $record) {
+                        if ($record['type'] !== 'TXT') $verified[] = $record['name'];
+                    }
+                } catch (DomainConfigException $error) {
+                    if ($error->getCode() !== DomainDns::ROUTING_PENDING || empty($details['ownershipVerified'])) {
+                        throw new DomainConfigException($binding->domain.'：'.$error->getMessage(),0,$error);
+                    }
+                    $pending = true;
+                }
             }
+        } catch (\Throwable $error) {
+            $this->rows()->where('binding_id',$website->binding_id)->where('lease_id',$website->lease_id)
+                ->update(['lease_id'=>null,'next_check_at'=>null,'last_error'=>'DNS 检测已暂停，请核对域名归属后重新检测']);
+            throw $error;
         }
-        $this->db->transaction(function() use ($tenant,$site,$operator,$host,$eligible) {
+        $this->db->transaction(function() use ($tenant,$site,$operator,$host,$eligible,$details,$verified,$pending,$scheduled) {
             $this->publicationLock();
             $this->site($tenant,$site);
             $b = $this->websites($tenant,$site)->where('domain',$host)->first();
             if (!$b || $b->binding_id !== $eligible[0]->binding_id) $this->fail('绑定已变更，请重新验证');
-            if ($b->status !== 'waiting_for_dns') return;
+            if ($b->status !== 'waiting_for_dns' || $b->lease_id !== $eligible[0]->lease_id) return;
             $related = $this->isServiceName($b) ? [] : $this->companions($b,true);
             foreach ($related as $item) {
                 if (!in_array($item['status'], ['waiting_for_dns','active',...self::RETRY_STATES],true)
@@ -270,8 +304,21 @@ final class DomainBindings
             $ids = array_column($this->pendingGroup($b,$related),'binding_id');
             if (array_diff($ids,array_column($eligible,'binding_id'))) $this->fail('绑定已变更，请重新验证');
             $now = $this->now();
+            if ($pending) {
+                $started = (int)($details['dnsStartedAt'] ?? time());
+                if (!$scheduled && !empty($details['dnsCheckExpired'])) $started = time();
+                $delay = self::dnsDelay(time()-$started);
+                $this->rows()->where('binding_id',$b->binding_id)->update([
+                    'actor_type'=>$this->actor,'operator_id'=>$operator,'lease_id'=>null,'last_error'=>null,
+                    'next_check_at'=>$delay ? $this->now($delay) : null,'updated_at'=>$now,
+                    'upstream_details'=>json_encode(['ownershipVerified'=>true,'dnsStartedAt'=>$started,
+                        'verifiedHosts'=>$verified,'dnsCheckExpired'=>!$delay],JSON_THROW_ON_ERROR),
+                ]);
+                return;
+            }
             $this->rows()->whereIn('binding_id',$ids)->where('status','waiting_for_dns')
-                ->update(['status'=>'creating','actor_type'=>$this->actor,'operator_id'=>$operator,'next_check_at'=>$now,'updated_at'=>$now]);
+                ->update(['status'=>'creating','actor_type'=>$this->actor,'operator_id'=>$operator,'lease_id'=>null,
+                    'last_error'=>null,'next_check_at'=>$now,'updated_at'=>$now]);
         });
     }
 
@@ -281,7 +328,18 @@ final class DomainBindings
             static fn($item)=>$item['status']==='waiting_for_dns'),'binding'))];
     }
 
-    public function verifyOwnership(int $tenant,int $site,string $domain): void
+    private static function dnsDelay(int $elapsed): int
+    {
+        return match (true) {
+            $elapsed < 300 => min(30,300-$elapsed),
+            $elapsed < 900 => min(60,900-$elapsed),
+            $elapsed < 1800 => min(120,1800-$elapsed),
+            $elapsed < 3600 => min(300,3600-$elapsed),
+            default => 0,
+        };
+    }
+
+    public function verifyOwnership(int $tenant,int $site,string $domain,?int $operator=null): void
     {
         $this->site($tenant,$site);
         $b=$this->websites($tenant,$site)->where('domain',DomainDns::normalize($domain))->first();
@@ -290,7 +348,9 @@ final class DomainBindings
         $this->dns->verify($b,true);
         // No Lambda job is scheduled here. Final verification rechecks both records.
         $this->rows()->where('binding_id',$b->binding_id)->where('status','waiting_for_dns')
-            ->update(['upstream_details'=>json_encode(['ownershipVerified'=>true]),'updated_at'=>$this->now()]);
+            ->whereNull('next_check_at')->update(['upstream_details'=>json_encode(['ownershipVerified'=>true,'dnsStartedAt'=>time()]),
+                'actor_type'=>$this->actor,'operator_id'=>$operator ?? $b->operator_id,'next_check_at'=>$this->now(30),
+                'last_error'=>null,'updated_at'=>$this->now()]);
     }
 
     public function remove(int $tenant,int $site,int $operator,string $domain,callable $publish,bool $requirePublished = false): void
@@ -493,9 +553,27 @@ final class DomainBindings
         return $input;
     }
 
+    public function sweepDns(callable $log): void
+    {
+        $jobs = $this->rows()->where('actor_type',$this->actor)->where('domain_role','website')
+            ->where('status','waiting_for_dns')->where('next_check_at','<=',$this->now())
+            ->orderBy('next_check_at')->limit(20)->get();
+        foreach ($jobs as $job) {
+            try {
+                $this->checkRouting((int)$job->tenant_id,(int)$job->site_id,(int)$job->operator_id,$job->domain,$job);
+            } catch (\Throwable $e) {
+                // A disabled site or conflict can fail before the DNS lease is acquired.
+                $this->rows()->where('binding_id',$job->binding_id)->where('actor_type',$this->actor)
+                    ->where('status','waiting_for_dns')->where('next_check_at',$job->next_check_at)
+                    ->update(['next_check_at'=>null,'lease_id'=>null,'last_error'=>'自动检测已暂停，请检查站点和域名状态']);
+                $log($job->binding_id,$e);
+            }
+        }
+    }
+
     private function due()
     {
-        return $this->rows()->where('actor_type',$this->actor)->where('next_check_at','<=',$this->now());
+        return $this->rows()->where('actor_type',$this->actor)->whereIn('status',self::RETRY_STATES)->where('next_check_at','<=',$this->now());
     }
 
     private function claim(object $candidate, bool $parallel): array

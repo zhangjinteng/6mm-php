@@ -10,6 +10,7 @@ final class DomainDns implements BindingDns
 {
     // Legacy proofs are unprefixed hex and remain valid only at the original hostname.
     public const ZONE_PROOF_PREFIX = 'zone-v1-';
+    public const ROUTING_PENDING = 1001;
 
     public function __construct(private array $config) {}
 
@@ -74,7 +75,8 @@ final class DomainDns implements BindingDns
             try {
                 $reply = $resolver->query($fqdn, $record['type']);
             } catch (\NetDNS2\Exception) {
-                throw new DomainConfigException('未能从权威 DNS 读取 '.$record['type'].' 记录，请确认解析已生效');
+                throw new DomainConfigException('未能从权威 DNS 读取 '.$record['type'].' 记录，请确认解析已生效',
+                    $record['type'] === 'TXT' ? 0 : self::ROUTING_PENDING);
             }
             $values = [];
             foreach ($reply->answer as $rr) {
@@ -85,7 +87,8 @@ final class DomainDns implements BindingDns
             }
             $expected = $record['values']; sort($expected); sort($values);
             $matches = $record['type'] === 'TXT' ? in_array($expected[0],$values,true) : $expected === $values;
-            if (!$reply->header->aa || !$matches) throw new DomainConfigException('请核对 '.$fqdn.' 的 '.$record['type'].' 记录');
+            if (!$reply->header->aa || !$matches) throw new DomainConfigException('请核对 '.$fqdn.' 的 '.$record['type'].' 记录',
+                $record['type'] === 'TXT' ? 0 : self::ROUTING_PENDING);
         }
     }
 }
