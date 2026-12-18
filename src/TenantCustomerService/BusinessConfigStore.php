@@ -12,6 +12,7 @@ final class BusinessConfigStore
     public function __construct(private CustomerServiceContext $host, private ?\Closure $initializeContract = null,
         private ?\Closure $prepareEmail = null) {}
 
+    // KYC is never seeded. Row presence grants access, enabled is the site's choice.
     private const MODULES = ['contract', 'seconds', CustomerService::MODULE];
 
     private function table(string $name): Builder
@@ -73,10 +74,11 @@ final class BusinessConfigStore
         return ['count' => $count, 'lists' => $tenants->map(function ($tenant) use ($firstSites, $modules, $customers): array {
             $site = $firstSites->get($tenant->tenant_id);
             $flags = array_fill_keys(self::MODULES, false);
+            if ($this->host->actorType === 'platform') $flags['kyc'] = false;
             $updated = $site?->updated_at;
             foreach ($modules->get($site?->site_id, collect()) as $module) {
                 if (array_key_exists($module->module_code, $flags)) {
-                    $flags[$module->module_code] = (bool) $module->enabled;
+                    $flags[$module->module_code] = $module->module_code === 'kyc' || (bool) $module->enabled;
                     if ($module->updated_at && (!$updated || strtotime($module->updated_at) > strtotime($updated))) $updated = $module->updated_at;
                 }
             }
@@ -143,6 +145,9 @@ final class BusinessConfigStore
         $json = $this->table('wl_channel_configs')->where('tenant_id', $tenant->tenant_id)->value('customer_service');
         $config = $json ? json_decode($json, true, 512, JSON_THROW_ON_ERROR) : [];
         $flags = array_replace(array_fill_keys(self::MODULES, false), array_fill_keys($enabled, true));
+        if ($this->host->actorType === 'platform') {
+            $flags['kyc'] = $this->businessModules()->where('site_id', $site->site_id)->where('module_code', 'kyc')->exists();
+        }
         if ($this->host->actorType === 'platform' && array_key_exists('platform_authorized', $config)) {
             $flags[CustomerService::MODULE] = $config['platform_authorized'] === true;
         }
@@ -159,13 +164,17 @@ final class BusinessConfigStore
     {
         $this->host->assertActor($operatorId);
         $this->host->assertCanPublish();
+        if (array_key_exists('kyc', $input['modules']) && ($this->host->actorType !== 'platform'
+            || !is_bool($input['modules']['kyc']) || array_key_exists(CustomerService::MODULE, $input['modules']))) {
+            $this->reject('KYC 授权仅允许总后台操作，请与客服开户分开提交');
+        }
         if (array_key_exists(CustomerService::MODULE, $input['modules']) && !($input['require_existing_customer_binding'] ?? false)) {
             if (!is_bool($input['modules'][CustomerService::MODULE])) $this->reject('客服模块参数无效');
             return (new CustomerLifecycleService($this->host))->transition($input, $operatorId, function () use ($input): bool {
                 $this->writer()->lock();
                 [, $site, $version, $target] = $this->context((string) $input['tenant_id']);
                 $this->assertVersion($site, $version, $input);
-                $this->secondaryCustomerSites((string)$input['tenant_id'], $site);
+                $this->secondarySites((string)$input['tenant_id'], $site);
                 $this->assertCustomerClassification((string)$site->site_id);
                 return in_array(CustomerService::MODULE, $target->entitlements, true);
             }, function (string $operationId, bool $effective) use ($input, $operatorId): array {
@@ -177,11 +186,11 @@ final class BusinessConfigStore
     }
 
     /** Validate every affected site before HTTP and again before committing publication. */
-    private function secondaryCustomerSites(string $tenantId, object $primary): array
+    private function secondarySites(string $tenantId, object $primary, bool $customer = true): array
     {
         $targets = [];
         foreach ($this->table('wl_sites')->where('tenant_id', $tenantId)->where('site_id', '<>', $primary->site_id)->orderBy('site_id')->get() as $site) {
-            $this->assertCustomerClassification((string)$site->site_id);
+            if ($customer) $this->assertCustomerClassification((string)$site->site_id);
             [$version] = $this->siteContext($tenantId, $site);
             $targets[$site->site_id] = $version;
         }
@@ -200,8 +209,10 @@ final class BusinessConfigStore
             }
             if (array_key_exists(CustomerService::MODULE, $input['modules'])) $this->assertCustomerClassification((string) $site->site_id);
             if (($input['modules'][CustomerService::MODULE] ?? false) === true && !(new CustomerService($this->host))->bound((string) $input['tenant_id'])) $this->reject('客服账号尚未绑定，不能开启业务');
-            $secondary = array_key_exists(CustomerService::MODULE, $input['modules'])
-                ? $this->secondaryCustomerSites((string)$input['tenant_id'], $site) : [];
+            $kyc = $input['modules']['kyc'] ?? null;
+            unset($input['modules']['kyc']);
+            $secondary = ($kyc !== null || array_key_exists(CustomerService::MODULE, $input['modules']))
+                ? $this->secondarySites((string)$input['tenant_id'], $site, customer: $kyc === null) : [];
             foreach ($input['modules'] as $code => $enabled) {
                 if (!in_array($code, self::MODULES, true) || !is_bool($enabled)) $this->reject('模块参数无效');
             }
@@ -217,18 +228,39 @@ final class BusinessConfigStore
             }
             $grantChanged = $operationId && (new CustomerLifecycleService($this->host))->complete((string) $input['tenant_id'], $operationId, $operatorId,
                 in_array(CustomerService::MODULE, $target->entitlements, true));
+            $authorizationChanged = $kyc !== null && $this->setKycAuthorization((int)$site->site_id, $kyc);
             $result = $this->writer()->append((int)$input['tenant_id'], (int)$site->site_id, $version, $operatorId,
-                $this->host->actorReference(), $input['reason']);
+                $this->host->actorReference(), $input['reason'], authorizationChanged: $authorizationChanged);
             foreach ($secondary as $siteId => $siteVersion) {
-                $this->writeModule((int)$siteId, CustomerService::MODULE, $input['modules'][CustomerService::MODULE]);
+                if ($kyc === null) {
+                    $this->writeModule((int)$siteId, CustomerService::MODULE, $input['modules'][CustomerService::MODULE]);
+                } elseif (!$this->setKycAuthorization((int)$siteId, $kyc)) {
+                    continue;
+                }
                 $other = $this->writer()->append((int)$input['tenant_id'], (int)$siteId, $siteVersion, $operatorId,
-                    $this->host->actorReference(), $input['reason']);
+                    $this->host->actorReference(), $input['reason'], authorizationChanged: $kyc !== null);
                 $result['changed'] = $result['changed'] || $other['changed'];
                 $result['publication_version'] = $other['publication_version'];
             }
             $result['changed'] = $result['changed'] || $grantChanged;
             return $result + ['entitlement_version'=>(string)$this->table('wl_sites')->where('site_id',$site->site_id)->value('entitlement_version')];
         }, 3);
+    }
+
+    private function setKycAuthorization(int $siteId, bool $grant): bool
+    {
+        $query = $this->table('wl_site_modules')->where('site_id', $siteId)->where('module_code', 'kyc');
+        $row = $query->first();
+        if ($row && $row->module_type !== 'business') $this->reject('KYC 模块分类异常');
+        if ($grant === (bool)$row) return false;
+        if ($grant) {
+            $now = \Carbon\CarbonImmutable::now()->format('Y-m-d H:i:s.uP');
+            $query->insert(['site_id' => $siteId, 'module_code' => 'kyc', 'module_type' => 'business',
+                'enabled' => false, 'created_at' => $now, 'updated_at' => $now]);
+        } else {
+            $query->delete();
+        }
+        return true;
     }
 
     private function writeModule(int $siteId, string $code, bool $enabled): void

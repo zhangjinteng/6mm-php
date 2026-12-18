@@ -14,7 +14,7 @@ final class FeatureConfigStore
     public const CODE = 'trade_ranking';
     public const CONTENT_CODES = ['news', 'academy', 'help_center', 'feedback', 'announcement', 'vip_info'];
 
-    public function __construct(private ConnectionInterface $db, private bool $enabledSitesOnly = false, private bool $allowSiteSelection = false, private ?string $schema = null, private bool $contentFeatures = false)
+    public function __construct(private ConnectionInterface $db, private bool $enabledSitesOnly = false, private bool $allowSiteSelection = false, private ?string $schema = null, private bool $contentFeatures = false, private bool $kyc = false)
     {
         if ($schema !== null && !preg_match('/^[a-z_][a-z0-9_]*$/D', $schema)) throw new \InvalidArgumentException('Invalid feature schema');
     }
@@ -115,6 +115,10 @@ final class FeatureConfigStore
         if ($this->allowSiteSelection) $detail['sites'] = $this->table('wl_sites')->where('tenant_id', $tenant->tenant_id)
             ->when($this->enabledSitesOnly, fn ($q) => $q->where('status', 'enabled'))->orderBy('site_id')->get(['site_id', 'site_name'])
             ->map(fn ($site) => ['site_id' => (string) $site->site_id, 'site_name' => $site->site_name])->all();
+        if ($this->kyc) {
+            $policy = (new KycPolicyStore($this->table(...)))->read((int)$site->site_id);
+            if ($policy !== null) $detail['kyc'] = $policy;
+        }
         return $detail;
     }
 
@@ -124,12 +128,16 @@ final class FeatureConfigStore
         $features = $input['features'] ?? null;
         if (!is_array($features) || !$features || array_diff(array_keys($features), $this->codes())) $this->reject('不支持的功能开关字段');
         foreach ($features as $value) if (!is_bool($value)) $this->reject('功能开关必须为布尔值');
+        $saveKyc = array_key_exists('kyc', $input);
+        if ($saveKyc && (!$this->kyc || !is_array($input['kyc']) || !isset($input['expected_revision']))) {
+            $this->reject('KYC 参数或配置版本无效');
+        }
         $hasRevision = array_key_exists('expected_revision', $input);
         if ($hasRevision && (!$this->contentFeatures || !is_string($input['expected_revision']) || !preg_match('/^[a-f0-9]{64}$/D', $input['expected_revision']))) $this->reject('配置版本参数不正确');
         if (array_intersect(array_keys($features), self::CONTENT_CODES) && !$hasRevision) $this->reject('内容开关需要配置版本，请刷新后重试');
         if (!array_key_exists('expected_updated_at', $input) || ($input['expected_updated_at'] !== null
             && (!is_string($input['expected_updated_at']) || strlen($input['expected_updated_at']) > 64))) $this->reject('配置版本参数不正确');
-        return $this->db->transaction(function () use ($input, $operatorId, $actor, $audit): array {
+        return $this->db->transaction(function () use ($input, $operatorId, $actor, $audit, $saveKyc): array {
             $writer = new ConfigSnapshotWriter($this->table(...), $this->reject(...));
             $writer->lock();
             [$tenant, $site, $rows] = $this->context((string) $input['tenant_id'], isset($input['site_id']) ? (string) $input['site_id'] : null);
@@ -142,7 +150,11 @@ final class FeatureConfigStore
             foreach ($input['features'] as $code => $enabled) if ($before[$code] !== $enabled) $changes[$code] = $enabled;
             [$expected] = $writer->latest((int) $tenant->tenant_id, (int) $site->site_id);
             $draft = $expected === 0 && !$this->table('wl_site_domains')->where('site_id', $site->site_id)->exists();
-            if (!$changes) {
+            $kycChange = $saveKyc ? (new KycPolicyStore($this->table(...)))->save(
+                (int)$tenant->tenant_id, (int)$site->site_id, $operatorId, $input['kyc'],
+                CarbonImmutable::now()->format('Y-m-d H:i:s.uP')
+            ) : null;
+            if (!$changes && !$kycChange) {
                 if ($draft) return ['changed'=>false, 'detail'=>$this->detail($input)];
                 (new \SixMm\Shared\TenantConfig\ThemeSnapshotWriter($this->table(...)))->sync(
                     (int)$tenant->tenant_id, (int)$site->site_id, $operatorId, $actor, '保存功能开关');
@@ -163,7 +175,7 @@ final class FeatureConfigStore
                 }
             }
             if (!$draft) $writer->append((int) $tenant->tenant_id, (int) $site->site_id, $expected, $operatorId, $actor, '保存功能开关');
-            $audit(['tenant_id' => (string) $tenant->tenant_id, 'site_id' => (string) $site->site_id,
+            $audit(($kycChange ? ['kyc' => $kycChange] : []) + ['tenant_id' => (string) $tenant->tenant_id, 'site_id' => (string) $site->site_id,
                 'before' => array_intersect_key($before, $changes), 'features' => $changes, 'updated_at' => $now], $now);
             return ['changed' => true, 'detail' => $this->detail($input)];
         }, 3);

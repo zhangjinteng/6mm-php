@@ -124,7 +124,7 @@ final class ConfigSnapshotWriter
 
     /** Caller must acquire lock() BEFORE staging any changes in this transaction. */
     public function append(int $tenant, int $site, int $expected, int $operator, string $actor, string $reason, ?EmailPublication $emailPublication = null,
-        bool $lastUnbind = false, ?array $bindingBrand = null): array
+        bool $lastUnbind = false, ?array $bindingBrand = null, bool $authorizationChanged = false): array
     {
         $db = $this->rows('wl_sites')->getConnection();
         if (!$db->transactionLevel() || $operator < 1 || $site < 1 || $tenant < 1 || !trim($reason)
@@ -153,6 +153,16 @@ final class ConfigSnapshotWriter
             $version = $this->allocatePublication($previous, $actor, $reason);
             return $this->storeSnapshot($tenant, $site, $previous, $version, $operator, $actor, $reason,
                 $this->emailReferences()->schemaVersion($old), $payload, $domains, true, $bindingBrand);
+        }
+        // A new site inherits the tenant's grant at first publication, never another site's enabled flag.
+        if (!$old && !$authorizationChanged && !$this->siteRows('wl_site_modules', $site)->where('module_code', 'kyc')->exists()) {
+            $siblings = $this->rows('wl_sites')->where('tenant_id', $tenant)->where('site_id', '<>', $site)->select('site_id');
+            $grant = $this->rows('wl_site_modules')->whereIn('site_id', $siblings)->where('module_code', 'kyc')->first();
+            if ($grant && $grant->module_type === 'business') {
+                $now = \Carbon\CarbonImmutable::now();
+                $this->rows('wl_site_modules')->insert(['site_id'=>$site, 'module_code'=>'kyc', 'module_type'=>'business',
+                    'enabled'=>false, 'created_at'=>$now, 'updated_at'=>$now]);
+            }
         }
         $modules = $this->siteRows('wl_site_modules', $site)->where('enabled', true)->distinct()->orderBy('module_code')->pluck('module_code')->all();
         sort($modules, SORT_STRING);
@@ -245,7 +255,7 @@ final class ConfigSnapshotWriter
         $pub = $this->rows('wl_site_config_publications');
         $global = (int)$pub->max('publication_version');
         $map = $this->siteRows('wl_site_config_domains',$site);
-        if ($old && json_decode($payload) == $old) {
+        if (!$authorizationChanged && $old && json_decode($payload) == $old) {
             $repair = $map->orderBy('domain')->pluck('domain')->all() !== $domains;
             if ($repair) $this->replaceDomains($site,$domains);
             $theme = (new ThemeSnapshotWriter($this->table))->sync($tenant, $site, $operator, $actor, $reason, $previous);
