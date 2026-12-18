@@ -20,6 +20,10 @@ The existing publisher lock order, schema-v4 checksum checks, old-snapshot immut
 and global domain uniqueness apply. Requests include the edited site’s `expected_config_version`.
 Primary-only changes do not republish access-domain lists. No URL/DNS fetches are made.
 
+In local manual mode, non-primary API and WS rows can use private IPv4 addresses
+with ports (1–65535). The full address, including the port, is published in the
+site domains, domain index and snapshot. The role remains in the binding table.
+
 Verification: `php tests/tenant_brand.php`, host `TenantBrandDomainTest` /
 `WhiteLabelBrandTest`, and Platform's isolated `scripts/test-tenant-brand-postgres.sh`.
 

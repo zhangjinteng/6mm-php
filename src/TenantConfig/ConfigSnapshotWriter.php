@@ -6,6 +6,7 @@ namespace SixMm\Shared\TenantConfig;
 
 use Closure;
 use Illuminate\Support\Str;
+use SixMm\Shared\TenantBrand\DomainConfigValidator;
 
 /** All reads and writes use the caller's trusted table resolver and connection. */
 final class ConfigSnapshotWriter
@@ -68,6 +69,7 @@ final class ConfigSnapshotWriter
 
     private function domain(string $raw): string
     {
+        if (DomainConfigValidator::isLocalServiceEndpoint($raw)) return $raw;
         $domain = strtolower(rtrim($raw, '.'));
         $host = str_starts_with($domain, '*.') ? substr($domain, 2) : $domain;
         if (strlen($domain) > 253 || !str_contains($host, '.') || filter_var($host, FILTER_VALIDATE_IP) || !filter_var($host, FILTER_VALIDATE_DOMAIN, FILTER_FLAG_HOSTNAME)) {
@@ -103,6 +105,8 @@ final class ConfigSnapshotWriter
     /** A confirmed last website may include its managed gateway aliases, never another website. */
     public function isLastWebsite(int $tenant, int $site, array $names): bool
     {
+        // Manual API/WS endpoints leave with the last website, never count as websites.
+        $names = array_filter($names, static fn (string $name) => !DomainConfigValidator::isLocalServiceEndpoint($name));
         if (count($names) === 1) return true;
         if (!$names || count($names) > 3) return false;
         $bindings = $this->siteRows('wl_domain_bindings', $site)->where('tenant_id', $tenant)
