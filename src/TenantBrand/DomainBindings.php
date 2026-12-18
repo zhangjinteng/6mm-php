@@ -91,8 +91,16 @@ final class DomainBindings
             $this->fail("该白标域名配额不足（上限 {$limit} 个，剩余 {$remainingSlots} 个，本次需要 {$newBindings} 个）");
         }
         // Canceled bindings still count toward the rolling creation limit.
-        $recent = $this->rows()->where('tenant_id',$tenant)->where('created_at','>',$this->now(-86400))->count();
-        if ($recent >= $limit) $this->fail("该白标最近 24 小时已发起 {$recent} 次新绑定（上限 {$limit} 次），请稍后再试");
+        $attempts = $this->rows()->where('tenant_id',$tenant)->where('created_at','>',$this->now(-86400))
+            ->orderByDesc('created_at')->limit($limit)->pluck('created_at');
+        $recent = $attempts->count();
+        if ($recent >= $limit) {
+            // At most (limit - newBindings) newer attempts may remain, even after a quota reduction.
+            $retryAt = \Carbon\CarbonImmutable::parse($attempts[$limit - $newBindings], 'UTC')
+                ->utc()->addHours(24)->ceilMinute()->setTimezone(date_default_timezone_get())->format('n月j日H:i');
+            $subject = $this->actor === 'white_label' ? '您' : '该白标';
+            $this->fail("{$subject}已达新绑定上限（{$limit}次/24小时），请于{$retryAt}后重试");
+        }
         if ($recent + $newBindings > $limit) {
             $remaining = $limit - $recent;
             $this->fail("该白标最近 24 小时最多发起 {$limit} 次新绑定，剩余 {$remaining} 次，本次需要 {$newBindings} 次，请稍后再试");

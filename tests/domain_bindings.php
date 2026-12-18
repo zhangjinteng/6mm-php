@@ -143,6 +143,18 @@ catch (DomainConfigException $e) { check(str_contains($e->getMessage(),'剩余 2
 check($db->table('wl_domain_bindings')->where('tenant_id',3)->count()===3,'a group that does not fit leaves no partial rows');
 $p->remove(3,30,8,'one.quota.example.com',$never);
 denied(fn()=>$w->prepare(3,30,9,'one.quota.example.com')); // canceled website and service attempts still count
+$p->setLimit(3,30,3,static fn()=>null);
+$latest = intdiv(time(),60)*60 - 600;
+foreach (['website','api','ws'] as $i=>$role) {
+    $db->table('wl_domain_bindings')->where('tenant_id',3)->where('domain_role',$role)
+        ->update(['created_at'=>gmdate('Y-m-d H:i:s',$latest - (2-$i)*600).'+00:00']);
+}
+try { $w->prepare(3,30,9,'one.quota.example.com'); throw new LogicException('expected rolling limit rejection'); }
+catch (DomainConfigException $e) {
+    $retryAt = date('n月j日H:i',$latest + 86400);
+    check($e->getMessage()==="您已达新绑定上限（3次/24小时），请于{$retryAt}后重试",'wait for all three slots without rounding an exact minute up');
+}
+$p->setLimit(3,30,5,static fn()=>null);
 $db->table('wl_domain_bindings')->where('tenant_id',3)->where('status','deleted')
     ->update(['created_at'=>gmdate('Y-m-d H:i:s',time()-86401).'+00:00']);
 $w->prepare(3,30,9,'one.quota.example.com');
@@ -159,8 +171,24 @@ $p->remove(3,30,8,'four.quota.example.com',$never);
 $p->remove(3,30,8,'one.quota.example.com',$never);
 check($p->quota(3,30)['used']===4,'canceled records release slots without resetting the rolling history');
 $p->setLimit(3,30,5,static fn()=>null);
-try { $w->prepare(3,30,9,'five.quota.example.com'); throw new LogicException('expected the lowered allocation to apply'); }
-catch (DomainConfigException $e) { check(str_contains($e->getMessage(),'已发起 6 次新绑定（上限 5 次）'),'lowering allocation retains history and updates the rolling limit'); }
+$timezone = date_default_timezone_get();
+date_default_timezone_set('Asia/Shanghai');
+try {
+    $base = intdiv(time(), 60) * 60 - 3600;
+    $history = $db->table('wl_domain_bindings')->where('tenant_id',3)->where('created_at','>',gmdate('Y-m-d H:i:s',time()-86400).'+00:00');
+    foreach ($history->orderBy('binding_id')->pluck('binding_id') as $i=>$id) {
+        $db->table('wl_domain_bindings')->where('binding_id',$id)
+            ->update(['created_at'=>gmdate('Y-m-d H:i:s',$base + $i * 600 + 15).'+00:00']);
+    }
+    // Six attempts and a lowered limit of five: wait for the second oldest to expire.
+    $retryAt = date('n月j日H:i',$base + 600 + 86400 + 60);
+    foreach ([[$p,'该白标'],[$w,'您']] as [$store,$subject]) {
+        try { $store->prepare(3,30,9,'five.quota.example.com'); throw new LogicException('expected the lowered allocation to apply'); }
+        catch (DomainConfigException $e) { check($e->getMessage()==="{$subject}已达新绑定上限（5次/24小时），请于{$retryAt}后重试",'localized retry time: '.$e->getMessage()); }
+    }
+} finally {
+    date_default_timezone_set($timezone);
+}
 $w->prepare(4,40,9,'other.second.example.com'); // separate tenant, same operator
 $cfg=['cname_target'=>'target.example.net','apex_ready'=>true,'apex_ipv4'=>['1.1.1.1','8.8.8.8','9.9.9.9']];
 $b=(object)['domain'=>'brand.co.uk','dns_zone'=>'brand.co.uk','ownership_token'=>'abc'];
