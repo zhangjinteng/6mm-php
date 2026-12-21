@@ -105,11 +105,19 @@ final class ApplicationReadService
 
     private function openingReceipt(object $row): array
     {
+        // A reapproval may point to the original LEAD receipt. Follow one verified link only.
+        $source = $row->reused_lead_application_id ?? $row->id;
         $opening = $this->connection->table('copytrading.account_operations')
-            ->where('id', 'user-opening:LEAD:' . $row->id)
+            ->when($source !== $row->id, fn ($q) => $q->whereExists(fn ($q) => $q
+                ->from('copytrading.applications as src')
+                ->where(['src.id' => $source, 'src.state' => 'APPROVED', 'src.leader_id' => $row->leader_id,
+                    'src.scope' => $row->scope, 'src.business' => $row->business, 'src.user_id' => $row->user_id,
+                    'src.home_site_id' => $row->home_site_id, 'src.agent_id' => $row->agent_id])
+                ->whereNull('src.reused_lead_application_id')))
+            ->where('id', 'user-opening:LEAD:' . $source)
             ->whereRaw("spec->>'Scope' = ? and spec->>'Subject' = ?", [$row->scope, $row->user_id])
             ->whereRaw("spec->>'Home' = ? and spec->>'Agent' = ?", [(string) $row->home_site_id, (string) $row->agent_id])
-            ->whereRaw("spec->'Command'->>'Purpose' = 'LEAD' and spec->'Command'->>'BusinessKey' = ?", [$row->id])
+            ->whereRaw("spec->'Command'->>'Purpose' = 'LEAD' and spec->'Command'->>'BusinessKey' = ?", [$source])
             ->selectRaw("state, result->>'OwnerUserID' as subject, result->>'ExecutionUserID' as execution_uid, result->>'RelationID' as relation_id")
             ->first();
         $confirmed = $opening && $opening->state === 'SUCCEEDED' && $opening->subject === $row->user_id
@@ -129,13 +137,13 @@ final class ApplicationReadService
                 'a.submitted_at', 'a.reviewed_at', 'a.rule_id', 'a.reason', 'a.reviewer',
                 'o.owner_id', 'o.owner_type', 'o.owner_name'])
             ->selectRaw("case a.business when 'CONTRACT' then '合约' when 'PREDICTION' then '预测' else a.business end as business_label")
-            ->selectRaw("case a.state when 'PENDING' then '待人工审核' when 'APPROVED' then '已通过' when 'REJECTED' then '未通过' end as state_label")
+            ->selectRaw("case a.state when 'PENDING' then '待人工审核' when 'APPROVED' then '已通过' when 'REJECTED' then '未通过' when 'WITHDRAWN' then '已撤回' end as state_label")
             ->selectRaw("case when a.method in ('MANUAL','AWAIT_MANUAL') then '人工' when a.method = 'AUTO' then '自动' when a.method = 'LEGACY_UNKNOWN' then '历史未留存' else a.method end as method_label")
             ->selectRaw("case a.assessment->>'Passed' when 'true' then '通过' when 'false' then '未通过' else '历史未留存' end as check_label")
             ->selectRaw("to_char(a.submitted_at, 'YYYY-MM-DD HH24:MI:SS') as submitted, to_char(a.reviewed_at, 'YYYY-MM-DD HH24:MI:SS') as processed");
 
         if ($withReviewFacts) {
-            ApplicationApprovalSnapshot::select($base)->addSelect('a.internal_note');
+            ApplicationApprovalSnapshot::select($base)->addSelect('a.internal_note', 'a.reused_lead_application_id', 'a.business');
         }
         return $this->connection->query()->fromSub($base, 'applications');
     }
