@@ -16,7 +16,8 @@ final class ManagementService
         private ConnectionInterface $db,
         private array $owners,
         private string $actor,
-        private string $authority
+        private string $authority,
+        private ?SymbolCatalog $catalog = null
     ) {
         self::require($actor !== '' && in_array($authority, ['platform_admin', 'merchant_admin'], true), 403);
         $this->platform = $authority === 'platform_admin';
@@ -108,6 +109,14 @@ final class ManagementService
 
     public function settings(string $view, ?string $target): array
     {
+        if ($view === 'copy-products') {
+            $symbols = new SymbolRules($this->db, $this->catalog, $this->owners, $this->platform);
+            $list = $symbols->targets();
+            $target ??= array_key_first($list);
+            self::require($target === null || isset($list[$target]), 403);
+            $options = array_map(fn ($r) => array_intersect_key($r, array_flip(['id','ownerName','ownerType','agentId','homeSiteId'])), array_values($list));
+            return ['targets'=>$options,'target'=>$target] + ($target === null ? ['products'=>[],'errors'=>[]] : $symbols->form($list[$target]));
+        }
         $targets = $this->targets($view);
         $target ??= array_key_first($targets);
         $result = ['targets' => array_values($targets), 'target' => $target];
@@ -135,6 +144,12 @@ final class ManagementService
                     ->lock('for update of l')->first(['l.*']);
                 self::require($leader !== null, 403);
                 $scope = $leader->scope;
+            } elseif ($view === 'copy-products') {
+                $symbols = new SymbolRules($this->db, $this->catalog, $this->owners, $this->platform);
+                $r = $symbols->targets()[$input['target']] ?? null;
+                self::require($r !== null, 403);
+                $scope = $r['scope'];
+                $symbols->lock($r, $this->actor, $input['section']);
             } else {
                 $id = $input['target'] ?? null;
                 $targets = $this->targets($view);
@@ -166,7 +181,10 @@ final class ManagementService
                 self::require($old && hash_equals($old->fingerprint, $fingerprint), 409);
                 return ['reference' => $old->reference, 'outcome' => 'replayed'];
             }
-            if (isset($leader)) {
+            if (isset($symbols)) {
+                $symbols->publish($r, $input, $reference);
+                $this->audit($scope, 'SYMBOL_RULE_SAVED', $reference);
+            } elseif (isset($leader)) {
                 $this->qualification($leader, $input, $reference);
                 $this->audit($scope, 'QUALIFICATION_'.$input['kind'], $reference);
             } else {
