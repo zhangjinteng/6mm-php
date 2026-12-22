@@ -111,11 +111,9 @@ final class ManagementService
     {
         if ($view === 'copy-products') {
             $symbols = new SymbolRules($this->db, $this->catalog, $this->owners, $this->platform);
-            $list = $symbols->targets();
-            $target ??= array_key_first($list);
-            self::require($target === null || isset($list[$target]), 403);
-            $options = array_map(fn ($r) => array_intersect_key($r, array_flip(['id','ownerName','ownerType','agentId','homeSiteId'])), array_values($list));
-            return ['targets'=>$options,'target'=>$target] + ($target === null ? ['products'=>[],'errors'=>[]] : $symbols->form($list[$target]));
+            $r = $symbols->current($target);
+            $option = array_intersect_key($r, array_flip(['id','ownerName','ownerType','agentId','homeSiteId']));
+            return ['targets'=>[$option],'target'=>$r['id']] + $symbols->form($r);
         }
         $targets = $this->targets($view);
         $target ??= array_key_first($targets);
@@ -146,8 +144,8 @@ final class ManagementService
                 $scope = $leader->scope;
             } elseif ($view === 'copy-products') {
                 $symbols = new SymbolRules($this->db, $this->catalog, $this->owners, $this->platform);
-                $r = $symbols->targets()[$input['target']] ?? null;
-                self::require($r !== null, 403);
+                self::require(is_string($input['target'] ?? null), 403);
+                $r = $symbols->current($input['target']);
                 $scope = $r['scope'];
                 $symbols->lock($r, $this->actor, $input['section']);
             } else {

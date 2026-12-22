@@ -28,9 +28,24 @@ final class SymbolRules
     }
 
     // Only a current explicit binding establishes access. All claims can veto it.
-    public function targets(): array
+    public function current(?string $expected = null): array
     {
+        self::reserved($this->db);
+        $row = $this->platform
+            ? ['scope'=>self::GLOBAL_SCOPE,'parent'=>self::GLOBAL_SCOPE,'homeSiteId'=>0,
+                'agentId'=>0,'ownerName'=>'全局币种限制','ownerType'=>'平台','active'=>true]
+            : $this->localOwner();
+        // Preserve the old identifier only as a guard against stale or foreign requests.
+        $id = hash('sha256', json_encode([$row['scope'],$row['homeSiteId'],$row['agentId'],$row['tenantId'] ?? 0]));
+        self::check($expected === null || hash_equals($id, $expected), 403);
+        return ['id'=>$id] + $row;
+    }
+
+    private function localOwner(): array
+    {
+        self::check(count($this->owners) === 1, 403);
         $owners = $this->catalog->active($this->owners);
+        self::check(count($owners) === 1, 403);
         $rows = $this->db->select(<<<'SQL'
             WITH versions AS (
                 SELECT scope, effective_at,body->'PredictionOwner' who,body->'Enabled' enabled,
@@ -64,17 +79,8 @@ final class SymbolRules
             JOIN trusted p ON p.who::text=jsonb_set(v.who,'{AgentID}','0')::text
             WHERE d."tenantId">0 AND d."homeSiteId">0 AND d."agentId">=0 ORDER BY v.scope COLLATE "C"
             SQL, [self::GLOBAL_SCOPE,json_encode($owners, JSON_THROW_ON_ERROR)]);
-        self::reserved($this->db);
-        if ($this->platform) {
-            array_unshift($rows, (object) ['scope'=>self::GLOBAL_SCOPE,'parent'=>self::GLOBAL_SCOPE,'homeSiteId'=>0,
-                'agentId'=>0,'ownerName'=>'全局币种限制','ownerType'=>'平台','active'=>true]);
-        }
-        $out = [];
-        foreach ($rows as $row) {
-            $id = hash('sha256', json_encode([$row->scope,$row->homeSiteId,$row->agentId,$row->tenantId ?? 0]));
-            $out[$id] = ['id'=>$id] + (array) $row;
-        }
-        return $out;
+        self::check(count($rows) === 1, 403);
+        return (array) $rows[0];
     }
 
     private static function reserved(ConnectionInterface $db): void
@@ -108,7 +114,7 @@ final class SymbolRules
         $this->db->table('copytrading.user_gates')->insertOrIgnore($gate);
         $this->db->table('copytrading.user_gates')->where($gate)->lockForUpdate()->first(['scope']);
         self::gates($this->db, [$r['scope'],$r['parent'],self::GLOBAL_SCOPE], [self::business(explode('/', $section)[0])]);
-        self::check(($this->targets()[$r['id']] ?? null) === $r, 409);
+        self::check($this->current() === $r, 409);
         self::check($this->catalog->maySave() && $this->writable($r['scope'],self::business(explode('/', $section)[0])), 403);
     }
 
