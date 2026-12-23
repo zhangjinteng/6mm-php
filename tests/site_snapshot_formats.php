@@ -20,7 +20,6 @@ $db->statement('CREATE TABLE IF NOT EXISTS wl_site_email_template_item_versions 
 $db->table('wl_tenants')->insert(['tenant_id' => 1, 'tenant_name' => 'Alpha', 'status' => 'enabled']);
 $db->table('wl_sites')->insert(['site_id' => 10, 'tenant_id' => 1, 'site_name' => 'Alpha', 'status' => 'enabled', 'entitlement_version' => 1]);
 $db->table('wl_site_domains')->insert(['site_id' => 10, 'domain' => 'alpha.example', 'is_primary' => true]);
-$db->table('wl_site_config_domains')->insert(['site_id' => 10, 'domain' => 'alpha.example']);
 $auth = ['version' => 2, 'registrationClass' => 'white_label', 'emailRegistrationEnabled' => true,
     'emailLoginEnabled' => true, 'passwordManagementEnabled' => false];
 $db->table('wl_site_auth_policies')->insert(['site_id' => 10, 'version' => 2, 'registration_class' => 'white_label',

@@ -96,6 +96,11 @@ foreach ($tables as $table) $check(json_encode($db->table($table)->get()) === $b
 // Source drift and invalid published bodies fail closed, not via legacy/default fallback.
 $db->beginTransaction();
 try {
+    $db->table('wl_site_domains')->where('site_id',10)->update(['domain'=>'unpublished.example']);
+    $reject(static fn () => $save(['expectedVersion' => 3, 'siteName' => 'Cannot publish domain drift']));
+} finally { $db->rollBack(); }
+$db->beginTransaction();
+try {
     $db->table('wl_site_email_template_items')->where('site_id',10)->where('purpose','login')->where('locale','en')->update(['text_body' => 'Unpublished']);
     $reject(static fn () => $save(['expectedVersion' => 3, 'siteName' => 'Cannot publish drift']));
 } finally { $db->rollBack(); }

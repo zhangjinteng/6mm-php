@@ -42,7 +42,7 @@ final class ConfigSnapshotWriter
         $db->statement("SET LOCAL statement_timeout = '15s'");
         $tables = [];
         foreach (['wl_tenants','wl_sites','wl_site_domains','wl_site_modules','wl_site_auth_policies','wl_site_email_templates',
-            'wl_site_email_template_versions','wl_site_config_publications','wl_site_config_snapshots','wl_site_config_domains'] as $name) {
+            'wl_site_email_template_versions','wl_site_config_publications','wl_site_config_snapshots'] as $name) {
             $tables[] = $db->getQueryGrammar()->wrapTable($this->rows($name)->from);
         }
         $db->statement('LOCK TABLE '.implode(', ', $tables).' IN SHARE ROW EXCLUSIVE MODE');
@@ -88,13 +88,11 @@ final class ConfigSnapshotWriter
         }
         if (!$names && !$allowEmpty) $this->fail('请先配置至少一个站点域名');
         if (!$names) return [];
-        foreach (['wl_site_domains','wl_site_config_domains'] as $table) {
-            foreach ($this->rows($table)->where('site_id', '<>', $site)->pluck('domain') as $other) {
-                $other = $this->domain($other);
-                foreach ($names as $name => $_) {
-                    if ($other === $name || (str_starts_with($other, '*.') && str_ends_with($name, substr($other, 1)))
-                        || (str_starts_with($name, '*.') && str_ends_with($other, substr($name, 1)))) $this->fail('域名已被其他站点使用或与通配符冲突');
-                }
+        foreach ($this->rows('wl_site_domains')->where('site_id', '<>', $site)->pluck('domain') as $other) {
+            $other = $this->domain($other);
+            foreach ($names as $name => $_) {
+                if ($other === $name || (str_starts_with($other, '*.') && str_ends_with($name, substr($other, 1)))
+                    || (str_starts_with($name, '*.') && str_ends_with($other, substr($name, 1)))) $this->fail('域名已被其他站点使用或与通配符冲突');
             }
         }
         $domains = array_keys($names);
@@ -152,7 +150,7 @@ final class ConfigSnapshotWriter
             if (strlen($payload) > 1048576) $this->fail('站点配置超过容量限制');
             $version = $this->allocatePublication($previous, $actor, $reason);
             return $this->storeSnapshot($tenant, $site, $previous, $version, $operator, $actor, $reason,
-                $this->emailReferences()->schemaVersion($old), $payload, $domains, true, $bindingBrand);
+                $this->emailReferences()->schemaVersion($old), $payload, true, $bindingBrand);
         }
         // A new site inherits the tenant's grant at first publication, never another site's enabled flag.
         if (!$old && !$authorizationChanged && !$this->siteRows('wl_site_modules', $site)->where('module_code', 'kyc')->exists()) {
@@ -254,12 +252,9 @@ final class ConfigSnapshotWriter
         if (strlen($payload) > 1048576) $this->fail('站点配置超过容量限制');
         $pub = $this->rows('wl_site_config_publications');
         $global = (int)$pub->max('publication_version');
-        $map = $this->siteRows('wl_site_config_domains',$site);
         if (!$authorizationChanged && $old && json_decode($payload) == $old) {
-            $repair = $map->orderBy('domain')->pluck('domain')->all() !== $domains;
-            if ($repair) $this->replaceDomains($site,$domains);
             $theme = (new ThemeSnapshotWriter($this->table))->sync($tenant, $site, $operator, $actor, $reason, $previous);
-            return ['changed'=>$repair || $theme['changed'],'publication_version'=>(string)$global,'config_version'=>(string)$previous,'snapshot_version'=>(string)$previous];
+            return ['changed'=>$theme['changed'],'publication_version'=>(string)$global,'config_version'=>(string)$previous,'snapshot_version'=>(string)$previous];
         }
         $version = $this->allocatePublication($previous, $actor, $reason, $global);
         $emailPublication?->persist($this->table, $version, $operator, $actor, $reason);
@@ -273,7 +268,7 @@ final class ConfigSnapshotWriter
                 'payload_sha256'=>$ref['sha256'],'published_snapshot_version'=>$version]);
             $this->rows('wl_site_email_template_audits')->insert($audit+['template_version'=>1,'action'=>'create','before_templates'=>null,'after_templates'=>$raw]);
         }
-        return $this->storeSnapshot($tenant, $site, $previous, $version, $operator, $actor, $reason, $schemaVersion, $payload, $domains);
+        return $this->storeSnapshot($tenant, $site, $previous, $version, $operator, $actor, $reason, $schemaVersion, $payload);
     }
 
     private function allocatePublication(int $previous, string $actor, string $reason, ?int $global = null): int
@@ -289,19 +284,13 @@ final class ConfigSnapshotWriter
     }
 
     private function storeSnapshot(int $tenant, int $site, int $previous, int $version, int $operator, string $actor,
-        string $reason, int $schemaVersion, string $payload, array $domains, bool $bindingsOnly = false, ?array $brand = null): array
+        string $reason, int $schemaVersion, string $payload, bool $bindingsOnly = false, ?array $brand = null): array
     {
         if (strlen($payload) > 1048576) $this->fail('站点配置超过容量限制');
         $this->rows('wl_site_config_snapshots')->insert(['site_id'=>$site,'config_version'=>$version,'schema_version'=>$schemaVersion,'payload'=>$payload,
             'payload_sha256'=>hash('sha256',$payload),'previous_config_version'=>$previous ?: null,'rollback_of_config_version'=>null]);
-        $this->replaceDomains($site,$domains);
+        // Domain rows also own brand metadata. Only the domain editor may change them.
         (new ThemeSnapshotWriter($this->table))->sync($tenant, $site, $operator, $actor, $reason, $version, $bindingsOnly, $brand);
         return ['changed'=>true,'publication_version'=>(string)$version,'config_version'=>(string)$version,'snapshot_version'=>(string)$version];
-    }
-
-    private function replaceDomains(int $site,array $domains): void
-    {
-        $this->siteRows('wl_site_config_domains',$site)->delete();
-        $this->rows('wl_site_config_domains')->insert(array_map(static fn ($domain)=>['domain'=>$domain,'site_id'=>$site],$domains));
     }
 }
