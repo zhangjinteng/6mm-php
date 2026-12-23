@@ -31,7 +31,6 @@ foreach ([
     'wl_site_modules'=>'site_id bigint, module_code text, module_type text, enabled boolean',
     'wl_site_config_publications'=>'publication_version bigint primary key, published_by text, publish_reason text, published_at timestamptz',
     'wl_site_config_snapshots'=>'site_id bigint references control_plane.wl_sites, config_version bigint references control_plane.wl_site_config_publications, previous_config_version bigint, rollback_of_config_version bigint, schema_version bigint check(schema_version in (4,5)), payload text, payload_sha256 text, primary key(site_id,config_version), foreign key(site_id,previous_config_version) references control_plane.wl_site_config_snapshots(site_id,config_version)',
-    'wl_site_config_domains'=>'domain text primary key, site_id bigint references control_plane.wl_sites',
     'wl_site_auth_policies'=>'site_id bigint primary key, version bigint, registration_class text, email_registration_enabled boolean, email_login_enabled boolean, password_management_enabled boolean, updated_by bigint, updated_at timestamptz',
     'wl_site_email_templates'=>'site_id bigint primary key, version bigint, site_name text, default_locale text, templates jsonb, updated_by bigint',
     'wl_site_email_configs'=>"site_id bigint primary key references control_plane.wl_sites, version bigint check(version>0), site_name varchar(128), logo_url text not null default '', default_locale varchar(35), updated_by bigint check(updated_by>0), created_at timestamptz, updated_at timestamptz",

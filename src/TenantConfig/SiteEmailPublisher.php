@@ -218,11 +218,10 @@ final class SiteEmailPublisher
     {
         if (!$snapshot) return; // First publication is validated by ConfigSnapshotWriter.
         $domains = $this->table('wl_site_domains')->where('site_id', $site)->orderBy('domain')->pluck('domain')->all();
-        $index = $this->table('wl_site_config_domains')->where('site_id', $site)->orderBy('domain')->pluck('domain')->all();
         $published = $snapshot->domains; sort($published, SORT_STRING);
         $modules = $this->table('wl_site_modules')->where('site_id', $site)->where('enabled', true)->orderBy('module_code')->pluck('module_code')->all();
         $entitlements = $snapshot->entitlements; sort($entitlements, SORT_STRING);
-        if ($domains !== $published || $index !== $published || $modules !== $entitlements) $this->fail('站点域名、索引或模块与发布快照不一致，请先核对配置');
+        if ($domains !== $published || $modules !== $entitlements) $this->fail('站点域名或模块与发布快照不一致，请先核对配置');
         $siteRow = $this->table('wl_sites')->where('site_id', $site)->first();
         $tenant = $this->table('wl_tenants')->where('tenant_id', $siteRow->tenant_id)->first();
         $status = $siteRow->status === 'enabled' && $tenant?->status === 'enabled' ? 'enabled' : 'disabled';

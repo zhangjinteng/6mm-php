@@ -25,7 +25,6 @@ foreach ([10, 11, 20] as $site) $db->table('wl_sites')->insert([
     'site_id'=>$site, 'tenant_id'=>$site === 20 ? 2 : 1, 'site_name'=>'Site'.$site, 'entitlement_version'=>1,
 ]);
 $db->table('wl_site_domains')->insert(['site_id'=>20, 'domain'=>'other.example', 'is_primary'=>true]);
-$db->table('wl_site_config_domains')->insert(['site_id'=>20, 'domain'=>'other.example']);
 $db->table('wl_site_modules')->insert(['site_id'=>10, 'module_code'=>'news', 'module_type'=>'feature', 'enabled'=>true]);
 $db->table('wl_sites')->where('site_id',10)->update(['brand_draft'=>json_encode([
     'template_id'=>'6mm', 'logo_text'=>'Draft brand', 'color_primary'=>'#123456',
@@ -92,7 +91,7 @@ foreach ([10, 11] as $site) {
             && $theme['config']['appearance']['colorPrimary'] === '#123456', 'First publication preserves existing brand draft');
     }
 }
-$check($db->table('wl_site_config_domains')->count() === 1, 'No fabricated domain routes');
+$check($db->table('wl_site_domains')->pluck('domain')->all() === ['other.example'], 'No fabricated domain routes');
 $check($latest(20)->payload === json_encode($other), 'Other tenant untouched');
 $denied(fn ()=>$platform->publish($grant, 7));
 
@@ -119,7 +118,7 @@ $db->transaction(function () use ($db, $writer, $before): void {
 });
 $after = json_decode($latest()->payload, true); $expected = json_decode($before->payload, true); $expected['domains'] = ['alpha.example'];
 $check($after === $expected, 'Binding later preserves published settings');
-$check($db->table('wl_site_config_domains')->where('domain', 'alpha.example')->value('site_id') === 10, 'Binding adds route');
+$check($db->table('wl_site_domains')->where('domain', 'alpha.example')->value('site_id') === 10, 'Binding keeps the site domain');
 $theme = json_decode($db->table('wl_site_config_themes')->where('site_id',10)->orderByDesc('config_version')->value('payload'), true);
 $check($theme['config']['brand']['logoText'] === 'Draft brand', 'Binding does not discard brand');
 $db->table('wl_site_domains')->where('site_id', 10)->delete();

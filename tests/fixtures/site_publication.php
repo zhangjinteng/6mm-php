@@ -18,7 +18,6 @@ function publicationFixture(Connection $db, array $sites, bool $controlPlane = f
         'wl_site_auth_policies' => 'site_id integer primary key, version integer, registration_class text, email_registration_enabled boolean, email_login_enabled boolean, password_management_enabled boolean, updated_by integer, updated_at text',
         'wl_site_email_templates' => 'site_id integer primary key, version integer, site_name text, default_locale text, templates text, updated_by integer',
         'wl_site_email_template_versions' => 'site_id integer, template_version integer, payload text, payload_sha256 text, published_snapshot_version integer references wl_site_config_publications, primary key(site_id,template_version)',
-        'wl_site_config_domains' => 'domain text primary key, site_id integer not null',
         'wl_site_domains' => 'domain text unique, site_id integer, is_primary boolean, created_at text',
     ] as $name => $columns) $db->statement("CREATE TABLE IF NOT EXISTS {$prefix}$name ($columns)");
     foreach (['auth_policy' => 'policy_version integer, before_policy text, after_policy text', 'email_template' => 'template_version integer, before_templates text, after_templates text'] as $key => $columns) {

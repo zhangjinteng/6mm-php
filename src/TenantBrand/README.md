@@ -2,8 +2,10 @@
 
 `DomainConfigStore` is the common Platform / Agent implementation for access-domain
 validation, primary-domain selection, revision checking and atomic snapshot publication.
-It uses the existing `control_plane.wl_tenants`, `wl_sites`, `wl_site_domains` and
-`wl_site_config_publications`, `wl_site_config_snapshots` and `wl_site_config_domains` tables. The old global `wl_config_snapshots` is not written. The existing primary-domain migration and unique indexes
+It uses the existing `control_plane.wl_tenants`, `wl_sites`, `wl_site_domains`,
+`wl_site_config_publications` and `wl_site_config_snapshots` tables. The snapshot writer
+reads domains only from `wl_site_domains` and never rewrites those rows.
+The old global `wl_config_snapshots` is not written. The existing primary-domain migration and unique indexes
 must already be deployed. No new table or scheduled task is introduced.
 
 Hosts authorize identity before invoking the store. Agent passes the authenticated
@@ -22,7 +24,7 @@ Primary-only changes do not republish access-domain lists. No URL/DNS fetches ar
 
 In local manual mode, non-primary API and WS rows can use private IPv4 addresses
 with ports (1–65535). The full address, including the port, is published in the
-site domains, domain index and snapshot. The role remains in the binding table.
+site domains and snapshot. The role remains in the binding table.
 
 Verification: `php tests/tenant_brand.php`, host `TenantBrandDomainTest` /
 `WhiteLabelBrandTest`, and Platform's isolated `scripts/test-tenant-brand-postgres.sh`.

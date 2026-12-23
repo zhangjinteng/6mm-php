@@ -13,7 +13,6 @@ $db = $capsule->getConnection();
 $db->statement('CREATE TABLE wl_tenants (tenant_id integer PRIMARY KEY, tenant_name text, status text DEFAULT \'enabled\', updated_at text)');
 $db->statement('CREATE TABLE wl_sites (site_id integer PRIMARY KEY, tenant_id integer, site_name text, entitlement_version integer DEFAULT 1, status text, updated_at text)');
 $db->statement('CREATE TABLE wl_site_domains (site_id integer, domain text UNIQUE, is_primary boolean, created_at text)');
-$db->statement('CREATE TABLE wl_site_config_domains (domain text PRIMARY KEY, site_id integer NOT NULL)');
 $db->statement('CREATE TABLE wl_config_snapshots (snapshot_version integer PRIMARY KEY, schema_version integer, payload text, payload_sha256 text, previous_snapshot_version integer, rollback_of_snapshot_version integer, published_by text, publish_reason text, published_at text)');
 $db->table('wl_tenants')->insert([['tenant_id' => 1, 'tenant_name' => 'Alpha'], ['tenant_id' => 2, 'tenant_name' => 'Beta']]);
 $db->table('wl_sites')->insert([
@@ -97,18 +96,20 @@ $input['domains'][] = ['domain' => 'rollback.example', 'is_primary' => false];
 try { $store->save($input, 7, static function (): void { throw new RuntimeException('Audit failed'); }); }
 catch (RuntimeException $e) { $check($e->getMessage() === 'Audit failed'); }
 $check(!$db->table('wl_site_domains')->where('domain', 'rollback.example')->exists());
-$check(!$db->table('wl_site_config_domains')->where('domain', 'rollback.example')->exists());
 $check($db->table('wl_site_config_publications')->count() === 2 && $db->table('wl_config_snapshots')->count() === 1);
-$db->table('wl_site_config_domains')->insert(['domain' => 'rollback.example', 'site_id' => 20]);
+$input['domains'][2]['domain'] = 'other.example';
 try { $store->save($input, 7, $audit); throw new RuntimeException('Gateway domain reassigned'); }
 catch (DomainConfigException $e) { $check(str_contains($e->getMessage(), '其他站点')); }
-$check(!$db->table('wl_site_domains')->where('domain', 'rollback.example')->exists());
-$check((int) $db->table('wl_site_config_domains')->where('domain', 'rollback.example')->value('site_id') === 20);
+$check((int) $db->table('wl_site_domains')->where('domain', 'other.example')->value('site_id') === 20);
+$db->table('wl_site_domains')->insert(['domain'=>'*.other.example', 'site_id'=>20, 'is_primary'=>false]);
+$input['domains'][2]['domain'] = 'login.other.example';
+try { $store->save($input, 7, $audit); throw new RuntimeException('Wildcard collision accepted'); }
+catch (DomainConfigException $e) { $check(str_contains($e->getMessage(), '通配符')); }
+$check(!$db->table('wl_site_domains')->where('domain', 'login.other.example')->exists());
 $check($db->table('wl_site_config_publications')->count() === 2 && $db->table('wl_config_snapshots')->count() === 1);
 array_pop($input['domains']);
-$db->table('wl_site_config_domains')->where('site_id', 10)->delete();
-$check($store->save($input, 7, $audit)['changed']);
-$check($db->table('wl_site_config_domains')->where('site_id', 10)->orderBy('domain')->pluck('domain')->all() === ['backup.example', 'one.example']);
+$check(!$store->save($input, 7, $audit)['changed']);
+$check($db->table('wl_site_domains')->where('site_id', 10)->orderBy('domain')->pluck('domain')->all() === ['backup.example', 'one.example']);
 $check($db->table('wl_site_config_publications')->count() === 2 && $db->table('wl_config_snapshots')->count() === 1);
 // Initializing missing fields must not convert an existing merchant-only login policy.
 $db->table('wl_site_auth_policies')->insert(['site_id'=>20, 'version'=>5, 'registration_class'=>'agent_only',
@@ -154,6 +155,18 @@ $appearance = fn () => json_decode($db->table('wl_site_config_themes')->where('s
 $check($appearance() === ['schemaVersion'=>1, 'colorPrimary'=>'#B7F214']);
 $store->save($brandInput(['color_primary'=>'#2457d6']), 7, $audit);
 $check($appearance()['colorPrimary'] === '#2457D6');
+// Publishing a new snapshot and replaying it must not rewrite any site's domain rows.
+$domainRows = fn () => $db->table('wl_site_domains')->orderBy('domain')->get()->all();
+$beforePublish = $domainRows();
+$db->transaction(function () use ($db, $writer, $check) {
+    $writer->lock();
+    [$version] = $writer->latest(1, 10);
+    $db->table('wl_site_modules')->insert(['site_id'=>10, 'module_code'=>'news', 'enabled'=>true]);
+    $result = $writer->append(1, 10, $version, 7, 'platform-admin:7', 'Enable news');
+    $check($result['changed']);
+    $check(!$writer->append(1, 10, (int)$result['config_version'], 7, 'platform-admin:7', 'Replay')['changed']);
+});
+$check($domainRows() == $beforePublish);
 $store->save($brandInput(['template_id'=>'template-1']), 7, $audit);
 $check($appearance()['colorPrimary'] === '#2457D6');
 $store->save($brandInput(['color_primary'=>null]), 7, $audit);
