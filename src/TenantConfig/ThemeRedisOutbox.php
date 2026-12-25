@@ -13,7 +13,13 @@ final class ThemeRedisOutbox implements ThemeSnapshotReplication, AgreementTempl
     public const TABLE = 'wl_site_theme_redis_outbox';
     public const TYPES = ['theme', 'agreement_template'];
 
-    public function __construct(private ThemeRedisPublisher $publisher, private bool $enabled = true, private ?Closure $warning = null) {}
+    public function __construct(private ThemeRedisPublisher $publisher, private bool $enabled = true,
+        private ?Closure $warning = null, private ?string $runnerType = null)
+    {
+        if ($runnerType !== null && !in_array($runnerType, ['theme_runner_test','theme_runner_prod'], true)) {
+            throw new \InvalidArgumentException('Invalid theme Runner destination');
+        }
+    }
 
     private function requireTransaction(Closure $table): void
     {
@@ -24,18 +30,30 @@ final class ThemeRedisOutbox implements ThemeSnapshotReplication, AgreementTempl
 
     public function enqueue(Closure $table, int $site, bool $deliverAfterCommit = true): void
     {
+        $this->stageTheme($table, $site, $deliverAfterCommit, false);
+    }
+
+    private function stageTheme(Closure $table, int $site, bool $deliverAfterCommit, bool $runnerOnly): void
+    {
         if (!$this->enabled) return;
         $this->requireTransaction($table);
         $owner = $table('wl_sites')->where('site_id', $site)->first();
         $latest = $table('wl_site_config_themes')->where('site_id', $site)->orderByDesc('config_version')->first();
         if (!$owner || (int)$owner->tenant_id < 1 || !$latest) throw new \RuntimeException('Theme source missing for replication');
-        $this->stage($table, [
+        $snapshot = [
             'resource_type'=>'theme', 'resource_id'=>$site, 'locale'=>'',
             'tenant_id'=>$owner->tenant_id, 'site_id'=>$site,
             'config_version'=>$latest->config_version, 'schema_version'=>$latest->schema_version,
             'payload'=>$latest->payload, 'payload_sha256'=>$latest->payload_sha256,
             'previous_config_version'=>$latest->previous_config_version,
-        ], $deliverAfterCommit);
+        ];
+        // Normal publication stages both destinations in the caller's transaction.
+        // Repair jobs target only their own channel and never reset the other channel's ACK.
+        if (!$runnerOnly) $this->stage($table, $snapshot, $deliverAfterCommit);
+        if (($deliverAfterCommit || $runnerOnly) && $this->runnerType !== null) {
+            $snapshot['resource_type'] = $this->runnerType;
+            $this->stage($table, $snapshot, false, $runnerOnly);
+        }
     }
 
     public function enqueueTemplate(Closure $table, int $template, bool $deliverAfterCommit = true): void
@@ -68,7 +86,7 @@ final class ThemeRedisOutbox implements ThemeSnapshotReplication, AgreementTempl
         ], $deliverAfterCommit);
     }
 
-    private function stage(Closure $table, array $snapshot, bool $deliverAfterCommit): void
+    private function stage(Closure $table, array $snapshot, bool $deliverAfterCommit, bool $forceRunner = false): void
     {
         $identity = array_intersect_key($snapshot, array_flip(['resource_type','resource_id','locale']));
         $old = $table(self::TABLE)->where($identity)->lockForUpdate()->first();
@@ -79,6 +97,11 @@ final class ThemeRedisOutbox implements ThemeSnapshotReplication, AgreementTempl
         if (!hash_equals($snapshot['payload_sha256'], hash('sha256', $snapshot['payload']))) {
             throw new \RuntimeException('Configuration snapshot checksum mismatch');
         }
+        // Re-saving unchanged JSON is not a new delivery. During hourly repair an
+        // already pending copy of this version also satisfies the requested resend.
+        if ($snapshot['resource_type'] === $this->runnerType && $old
+            && (int)$old->config_version === (int)$snapshot['config_version']
+            && (!$forceRunner || $old->synced_version === null)) return;
         $now = CarbonImmutable::now('UTC');
         $table(self::TABLE)->updateOrInsert($identity, $snapshot + [
             'synced_version'=>null, 'attempts'=>0, 'next_attempt_at'=>$now,
@@ -104,7 +127,8 @@ final class ThemeRedisOutbox implements ThemeSnapshotReplication, AgreementTempl
         }
         $stats = ['processed'=>0, 'synced'=>0, 'failed'=>0];
         if (!$this->enabled) return $stats;
-        $jobs = $table(self::TABLE)->whereNull('synced_version')->where('next_attempt_at', '<=', CarbonImmutable::now('UTC'))
+        $jobs = $table(self::TABLE)->whereIn('resource_type', self::TYPES)
+            ->whereNull('synced_version')->where('next_attempt_at', '<=', CarbonImmutable::now('UTC'))
             ->when($site !== null, fn ($q) => $q->where('resource_type', 'theme')->where('site_id', $site))
             ->when($type !== null, fn ($q) => $q->where('resource_type', $type))
             ->when($id !== null, fn ($q) => $q->where('resource_id', $id))
@@ -132,18 +156,19 @@ final class ThemeRedisOutbox implements ThemeSnapshotReplication, AgreementTempl
     }
 
     /** Backward-compatible theme repair. Existing history is not regenerated or modified. */
-    public function rebuild(Closure $table, int $limit = 100, ?int $site = null, int $after = 0): array
+    public function rebuild(Closure $table, int $limit = 100, ?int $site = null, int $after = 0, bool $runnerOnly = false): array
     {
+        if ($runnerOnly && $this->runnerType === null) throw new \LogicException('Missing theme Runner destination');
         if (!$this->enabled) return [];
         $this->validateRebuild($table, $limit, $site, $after);
         $sites = $table('wl_site_config_themes')->select('site_id')->distinct()->where('site_id', '>', $after)
             ->when($site !== null, fn ($q) => $q->where('site_id', $site))->orderBy('site_id')->limit($limit)->pluck('site_id')->all();
-        foreach ($sites as $id) $table(self::TABLE)->getConnection()->transaction(function () use ($table, $id): void {
+        foreach ($sites as $id) $table(self::TABLE)->getConnection()->transaction(function () use ($table, $id, $runnerOnly): void {
             $owner = $table('wl_sites')->where('site_id', $id)->value('tenant_id');
             if ($owner === null) throw new \RuntimeException('Theme site missing');
             $table('wl_tenants')->where('tenant_id', $owner)->lockForUpdate()->first();
             $table('wl_sites')->where('site_id', $id)->lockForUpdate()->first();
-            $this->enqueue($table, (int)$id, false);
+            $this->stageTheme($table, (int)$id, false, $runnerOnly);
         });
         return array_map('intval', $sites);
     }

@@ -101,7 +101,7 @@ final class ThemeRedisOutboxSchema
         if ($db->getDriverName() !== 'pgsql') return;
         $db->statement("ALTER TABLE {$name}
             ADD CONSTRAINT wl_config_redis_scope_ck CHECK (
-                (resource_type='theme' AND site_id IS NOT NULL AND site_id=resource_id
+                (resource_type IN ('theme','theme_runner_test','theme_runner_prod') AND site_id IS NOT NULL AND site_id=resource_id
                     AND tenant_id IS NOT NULL AND tenant_id>0 AND locale='')
                 OR (resource_type='agreement_template' AND site_id IS NULL AND tenant_id IS NULL
                     AND locale ~ '^[a-z]{2,3}(-[A-Za-z0-9]{2,8})*$')),

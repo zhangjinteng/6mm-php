@@ -58,12 +58,21 @@ Tests: `php tests/site_email_publication.php`; `bash scripts/test-site-email-pos
 
 ## Generic Redis snapshots (Agent + Platform)
 
-The existing physical table control_plane.wl_site_theme_redis_outbox is retained and generalized. There is **no additional synchronization table**. Existing provider/class/command names remain compatible; implementations support both resource types:
+The existing physical table control_plane.wl_site_theme_redis_outbox is retained and generalized. There is **no additional synchronization table**. Existing provider/class/command names remain compatible. The Redis consumer only handles these two resource types:
 
 | resource_type | resource_id | locale | tenant_id / site_id | JSON source |
 | --- | --- | --- | --- | --- |
 | theme | site_id | empty string | owning tenant and site | exact row in wl_site_config_themes |
 | agreement_template | wl_agreements.id | actual template locale, e.g. en | both NULL | published platform template only |
+
+With the existing Laravel theme provider enabled, normal site publication also stages a separate copy
+of the committed theme in the same transaction: `theme_runner_test` for local or `theme_runner_prod`
+for production. Other environments do not opt in. The Runner row uses the same site identity and empty
+locale but has independent retry and acknowledgement state. Unchanged saves leave this state intact.
+Install Agent's `database/sql/2026_12_25_theme_runner_outbox.sql` on existing PostgreSQL installations
+after the module Kafka migration and before upgrading either publisher. Redis repair never queues Runner
+messages. Agent alone runs both minute retries and hourly rebuilds, and sends Runner frames over its
+authenticated Android worker connection. Use separate source databases for test and production.
 
 Subjects stay inside themes as the exact agreement variable names in `config.legal.entity`: `WHITE_LABEL_NAME` is **wl_tenants.tenant_name**; `LEGAL_ENTITY_NAME`, `REGISTRATION_NO`, `REGISTERED_ADDRESS`, `EFFECTIVE_DATE`, and `SUPPORT_EMAIL` come from the site's non-merchant partner_account_profiles fields legal_entity_name, registration_number, registered_address, effective_date, and support_email respectively. Root name remains the site's display name, and config.supportEmail is retained. Merchant profiles and profiles of other sites are never used. Missing values are null, never replaced by a site name or example. The former camelCase entity keys are no longer emitted.
 

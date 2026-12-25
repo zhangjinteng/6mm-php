@@ -33,7 +33,12 @@ final class ThemeRedisServiceProvider extends ServiceProvider
                 ['options' => ['prefix' => ''], $name => $connection]);
             return new ThemeRedisOutbox(new ThemeRedisPublisher(static fn () => $redis->connection($name),
                 (string)$settings['key_prefix'], (string)($settings['template_key_prefix'] ?? 'wl:config')), (bool)$settings['enabled'],
-                static fn (array $safe) => Log::warning('Configuration Redis delivery pending', $safe));
+                static fn (array $safe) => Log::warning('Configuration Redis delivery pending', $safe),
+                match ($app['config']->get('app.env')) {
+                    'local' => 'theme_runner_test',
+                    'production' => 'theme_runner_prod',
+                    default => null,
+                });
         });
         $this->app->bind(ThemeSnapshotReplication::class, static fn ($app) => $app->make(ThemeRedisOutbox::class));
         $this->app->bind(AgreementTemplateReplication::class, static fn ($app) => $app->make(ThemeRedisOutbox::class));
