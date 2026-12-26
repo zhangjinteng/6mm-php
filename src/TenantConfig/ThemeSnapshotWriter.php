@@ -38,6 +38,18 @@ final class ThemeSnapshotWriter
     }
     private function nullable(mixed $value): ?string { return $value === null || trim((string)$value) === '' ? null : trim((string)$value); }
 
+    private function bindings(int $tenant, int $site, \Illuminate\Support\Collection $domains): array
+    {
+        if ($domains->isEmpty()) return [];
+        // Managed websites become active just after their first snapshot, in the same transaction.
+        $ids = $this->siteRows('wl_domain_bindings', $site)->where('tenant_id', $tenant)
+            ->whereIn('status', ['active', 'publishing'])->whereIn('domain', $domains->pluck('domain'))
+            ->pluck('binding_id', 'domain');
+        return $domains->map(static fn ($d) => [
+            'domain'=>$d->domain, 'isPrimary'=>(bool)$d->is_primary, 'bindingId'=>$ids->get($d->domain),
+        ])->all();
+    }
+
     /** The caller must authorize this tenant and acquire its source locks before changing configuration. */
     public function sync(int $tenant, ?int $site, int $operator, string $actor, string $reason, ?int $publicationVersion = null,
         bool $bindingsOnly = false, ?array $brandValues = null): array
@@ -60,7 +72,7 @@ final class ThemeSnapshotWriter
         }
         if ($bindingsOnly && $old) {
             $data = $old;
-            $data->bindings = $domains->map(fn ($d)=>['domain'=>$d->domain,'isPrimary'=>(bool)$d->is_primary])->all();
+            $data->bindings = $this->bindings($tenant, $site, $domains);
             // A verification token belongs to the verified hostname, not its replacement.
             if (isset($data->config->seo)) {
                 $primary = $domains->first(fn ($d)=>(bool)$d->is_primary)?->domain;
@@ -150,7 +162,7 @@ final class ThemeSnapshotWriter
         if ($template !== null && !in_array($template, array_keys(SiteBrandAssets::TEMPLATE_COLORS), true)) throw new \RuntimeException('不支持的站点模板');
         if (!in_array($tenant->status, ['enabled','disabled'], true) || !in_array($site->status, ['enabled','disabled'], true)) throw new \RuntimeException('站点状态无效');
         return ['siteId'=>(string)$id,'name'=>$site->site_name,
-            'bindings'=>$domains->map(fn ($d)=>['domain'=>$d->domain,'isPrimary'=>(bool)$d->is_primary])->all(),
+            'bindings'=>$this->bindings((int)$tenant->tenant_id, $id, $domains),
             'access'=>['siteAvailability'=>$tenant->status === 'enabled' && $site->status === 'enabled' ? 'active' : 'inactive',
                 'modules'=>['contract'=>$flag('contract','business')?'enabled':'disabled','prediction'=>$flag('seconds','business')?'enabled':'disabled']],
             'config'=>['templateId'=>$template,'brand'=>['logoUrl'=>$this->nullable($brand?->logo_url ?? null),'faviconUrl'=>$this->nullable($brand?->favicon_url ?? null),

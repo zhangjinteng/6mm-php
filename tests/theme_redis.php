@@ -60,6 +60,9 @@ $check(!$db->table(ThemeRedisOutbox::TABLE)->exists());
 $check($redis->calls === 0);
 
 $db->table('wl_site_domains')->insert(['site_id' => 910024, 'domain' => 'site.example', 'is_primary' => true]);
+$bindingId = '12345678-1234-4abc-8def-123456789abc';
+$db->table('wl_domain_bindings')->insert(['binding_id'=>$bindingId, 'tenant_id'=>1, 'site_id'=>910024,
+    'domain'=>'site.example', 'status'=>'publishing']);
 $db->transaction(function () use ($db, $writer, $redis, $check): void {
     $writer->sync(1,910024,7,'test:7','first');
     $check($redis->calls === 0);
@@ -67,7 +70,9 @@ $db->transaction(function () use ($db, $writer, $redis, $check): void {
 });
 $check($redis->calls === 1 && isset($redis->hashes[$key]));
 $row = $db->table('wl_site_config_themes')->sole();
-$check(json_decode($row->payload, true, 512, JSON_THROW_ON_ERROR)['bindings'] === [['domain' => 'site.example', 'isPrimary' => true]]);
+$check(json_decode($row->payload, true, 512, JSON_THROW_ON_ERROR)['bindings'] === [
+    ['domain'=>'site.example', 'isPrimary'=>true, 'bindingId'=>$bindingId],
+]);
 $check($redis->hashes[$key]['payload'] === $row->payload && $redis->hashes[$key]['payload_sha256'] === $row->payload_sha256);
 $check($redis->hashes[$key]['previous_config_version'] === '');
 $check((int)$db->table(ThemeRedisOutbox::TABLE)->sole()->synced_version === (int)$row->config_version);

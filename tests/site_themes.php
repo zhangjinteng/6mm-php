@@ -40,6 +40,7 @@ catch (LogicException $e) { $check(true); }
 $first=$sync(); $row=$db->table('wl_site_config_themes')->sole();
 $p=json_decode($row->payload,true,512,JSON_THROW_ON_ERROR);
 $check($p['siteId']==='10' && $p['name']==='交易所' && $p['bindings'][0]['isPrimary']===true);
+$check($p['bindings'] === [['domain'=>'brand.example', 'isPrimary'=>true, 'bindingId'=>null]]);
 $check($p['access']['modules']===['contract'=>'enabled','prediction'=>'enabled']);
 $check($p['config']['features']['tradingRanking'] && $p['config']['features']['news'] && !$p['config']['features']['help']);
 $check($p['config']['features']['vipInfo'] === false);
@@ -105,6 +106,23 @@ $check(!str_contains(json_encode($latestPayload()),'foreign-key'));
 $db->table('wl_site_domains')->where('site_id',10)->update(['template_id'=>'6mm']);
 $sync();
 $check($latestPayload()['config']['templateId'] === '6mm' && $latestPayload()['config']['appearance']['colorPrimary'] === '#0ACCAA');
+$db->table('wl_site_domains')->insert(['site_id'=>10,'domain'=>'api.brand.example','is_primary'=>false]);
+$bindingId = '12345678-1234-4abc-8def-123456789abc';
+$db->table('wl_domain_bindings')->insert([
+    ['binding_id'=>$bindingId,'tenant_id'=>1,'site_id'=>10,'domain'=>'brand.example','status'=>'active'],
+    ['binding_id'=>'deleted','tenant_id'=>1,'site_id'=>10,'domain'=>'brand.example','status'=>'deleted'],
+    ['binding_id'=>'foreign','tenant_id'=>2,'site_id'=>10,'domain'=>'api.brand.example','status'=>'active'],
+    ['binding_id'=>'other-site','tenant_id'=>1,'site_id'=>11,'domain'=>'api.brand.example','status'=>'active'],
+]);
+$refresh = fn () => $db->transaction(fn () => $writer->sync(1,10,7,'test:7','bindings',bindingsOnly:true));
+$check($refresh()['changed']);
+$check($latestPayload()['bindings'] === [
+    ['domain'=>'brand.example','isPrimary'=>true,'bindingId'=>$bindingId],
+    ['domain'=>'api.brand.example','isPrimary'=>false,'bindingId'=>null],
+]);
+$check(!$refresh()['changed']);
+$db->table('wl_domain_bindings')->where('binding_id',$bindingId)->update(['status'=>'deleted']);
+$check($refresh()['changed'] && $latestPayload()['bindings'][0]['bindingId'] === null);
 $db->table('wl_site_config_themes')->delete();
 $check($sync(1,null)['changed'] && $db->table('wl_site_config_themes')->sole()->site_id===10);
 $db->table('wl_site_config_themes')->update(['payload_sha256'=>str_repeat('0',64)]);

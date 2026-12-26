@@ -11,7 +11,7 @@ Both hosts use `ThemeSnapshotWriter::sync(tenant, site, operator, actor, reason,
 - Missing optional settings are null/empty, never example data. Missing module rows mean disabled. Templates allow null, `template-1`, `template-2` and `6mm`. `seconds` maps to prediction; feature flags are selected only from feature-classified rows.
 - Legal documents include all five existing agreement types. `usePlatformTemplate` marks platform mode; `source.url` contains only a valid published custom URL (including a retained custom URL when platform mode is selected). Pure inline content without a published URL has null. Draft URLs and template bodies are not exposed.
 - Google verification tokens are included only when bound to the current primary domain. SEO translations do not imply enabled site locales. Customer service remains on its existing APIs; manual binding saves also synchronize the theme inside their local transaction, while lifecycle toggles synchronize at local publication.
-- Tenant availability is mapped to active/inactive. Domain bindings use hostnames (domain), not synthesized origins or binding IDs.
+- Tenant availability is mapped to active/inactive. Each published `bindings[]` item has `domain`, `isPrimary` and `bindingId`. The ID is the UUID of the matching tenant/site/domain in `wl_domain_bindings` (active or being published), or null if unavailable. Older snapshots may omit the field.
 
 Tests: `php tests/site_themes.php`, shared tenant configuration tests, and the hosts' isolated tenant/account configuration tests. Never use real application database credentials for tests.
 
