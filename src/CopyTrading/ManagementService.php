@@ -107,6 +107,47 @@ final class ManagementService
         return $list;
     }
 
+    public function readPlatformTemplate(string $view, string $scope, ?string $target): array
+    {
+        self::require($this->platform && !$this->owners, 403);
+        self::require(in_array($view, ['copy-rules', 'copy-application-settings', 'copy-grade-settings'], true), 403);
+        if (!preg_match('/^copy-template:[A-Za-z0-9_-]{1,64}$/D', $scope)) {
+            throw new ApplicationReviewException(409, '请先配置平台默认模板');
+        }
+        // Use the same dedicated prediction template as account initialization.
+        $allowed = $this->db->selectOne(<<<'SQL'
+            SELECT 1 FROM copytrading.rule_gates g
+            WHERE g.scope=? AND g.business='PREDICTION'
+              AND EXISTS (SELECT FROM copytrading.rule_gates WHERE scope=g.scope AND business='')
+              AND EXISTS (SELECT FROM copytrading.rule_versions WHERE scope=g.scope AND kind='SCOPE'
+                  AND business='' AND effective_at<=statement_timestamp())
+              AND EXISTS (SELECT FROM copytrading.rule_versions WHERE scope=g.scope AND kind='PLATFORM'
+                  AND business=g.business AND effective_at<=statement_timestamp())
+              AND NOT EXISTS (SELECT FROM copytrading.rule_versions WHERE scope=g.scope
+                  AND (jsonb_exists(body,'PredictionOwner') OR business NOT IN ('','PREDICTION')))
+              AND NOT EXISTS (SELECT FROM copytrading.policies WHERE scope=g.scope AND business<>'PREDICTION')
+              AND NOT EXISTS (SELECT FROM copytrading.applications WHERE scope=g.scope)
+              AND NOT EXISTS (SELECT FROM copytrading.leaders WHERE scope=g.scope)
+              AND NOT EXISTS (SELECT FROM copytrading.prediction_sources WHERE scope=g.scope)
+            SQL, [$scope]);
+        if (!$allowed) {
+            throw new ApplicationReviewException(409, '平台模板未初始化或归属冲突');
+        }
+        $business = 'PREDICTION';
+        $id = hash('sha256', json_encode(['platform', $scope, $business], JSON_THROW_ON_ERROR));
+        self::require($target === null || $target === $id, 403);
+        $form = (new ManagementRules($this->db, $scope, $business, true))->form($view);
+        foreach ($form['sections'] as $i => $section) {
+            $form['sections'][$i]['writable'] = false;
+        }
+        return [
+            'target' => $id, 'canWrite' => false,
+            'targets' => [compact('id', 'business') + [
+                'ownerType' => '平台', 'ownerId' => 'platform', 'ownerName' => '平台',
+            ]],
+        ] + $form;
+    }
+
     public function settings(string $view, ?string $target): array
     {
         if ($view === 'copy-products') {
