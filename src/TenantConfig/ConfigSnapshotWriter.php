@@ -70,7 +70,9 @@ final class ConfigSnapshotWriter
     private function domain(string $raw): string
     {
         if (DomainConfigValidator::isLocalServiceEndpoint($raw)) return $raw;
-        $domain = strtolower(rtrim($raw, '.'));
+        $domain = strtolower($raw);
+        if (DomainConfigValidator::isLocalDomainWithPort($domain)) return $domain;
+        $domain = rtrim($domain, '.');
         $host = str_starts_with($domain, '*.') ? substr($domain, 2) : $domain;
         if (strlen($domain) > 253 || !str_contains($host, '.') || filter_var($host, FILTER_VALIDATE_IP) || !filter_var($host, FILTER_VALIDATE_DOMAIN, FILTER_FLAG_HOSTNAME)) {
             $this->fail('站点域名无效');
@@ -105,6 +107,14 @@ final class ConfigSnapshotWriter
     {
         // Manual API/WS endpoints leave with the last website, never count as websites.
         $names = array_filter($names, static fn (string $name) => !DomainConfigValidator::isLocalServiceEndpoint($name));
+        // A hostname with a port can be a website. Only exclude confirmed manual API/WS bindings.
+        $withPorts = array_filter($names, [DomainConfigValidator::class, 'isLocalDomainWithPort']);
+        if ($withPorts && count($names) > 1) {
+            $services = $this->siteRows('wl_domain_bindings', $site)->where('tenant_id', $tenant)
+                ->whereIn('domain', $withPorts)->whereIn('domain_role', ['api', 'ws'])
+                ->where('status', 'active')->where('ownership_token', 'like', 'manual-%')->pluck('domain')->all();
+            $names = array_diff($names, $services);
+        }
         if (count($names) === 1) return true;
         if (!$names || count($names) > 3) return false;
         $bindings = $this->siteRows('wl_domain_bindings', $site)->where('tenant_id', $tenant)
